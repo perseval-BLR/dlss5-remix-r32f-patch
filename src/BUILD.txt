@@ -1,0 +1,7 @@
+BUILD (Windows, MSVC only -- no Vulkan SDK, no shader toolchain):
+  1) open "x64 Native Tools Command Prompt for VS 2022"
+  2) cd src
+  3) rc /nologo version.rc
+  4) cl /nologo /LD /EHsc /O2 /MT /std:c++17 dlss5-bridge.cpp /link /OUT:dlss5-bridge.addon64 version.res kernel32.lib user32.lib advapi32.lib
+The R32_SFLOAT (VkFormat 100) Remix-depth fix is in src/vkmirror.inc (see patch/*.patch).
+NOTE: src/ may also contain build outputs from this session (.addon64/.lib/.exp/.res) -- ignore them.

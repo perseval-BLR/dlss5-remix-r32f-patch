@@ -1,0 +1,2851 @@
+// dlss5-bridge - ReShade add-on.
+//
+// Lets a DLSS 5 neural-rendering add-on that only hooks D3D12 run inside a game
+// that renders with D3D11.
+//
+// The game's NVSDK_NGX_D3D11 CreateFeature and EvaluateFeature are hooked and
+// always forwarded untouched, so the game keeps working even if everything here
+// fails. The bridge then mirrors the same DLSS contract onto a second NGX
+// session running on its own D3D12 device -- and that D3D12 evaluate is the
+// call a DLSS 5 add-on detours and inserts itself into. Nothing about the other
+// add-on is modified; it simply receives genuine D3D12 NGX calls.
+//
+// Nothing on disk is patched. The only writes to foreign code are 14 bytes at
+// each of three function entry points in every module that exports the NGX D3D11
+// API -- six such modules in Baldur's Gate 3, twelve at most -- in memory,
+// restored around every call. vk_mirror=1 adds four more per module.
+//
+// Behaviour is driven by dlss5-bridge.cfg, re-read while the game runs, so
+// settings can be changed without restarting. dlss5-bridge.log records the
+// contract that was read, which resource-sharing direction the driver accepted,
+// and the result of every NGX call.
+//
+// Tested on Baldur's Gate 3. Nothing here is specific to it: the NGX entry
+// points are located by export name in whatever module exports them, and every
+// size and offset is taken from the game's own parameter block.
+//
+// Build:
+//   cl /nologo /LD /EHsc /O2 /MT dlss5-bridge.cpp \
+//      /link /OUT:dlss5-bridge.addon64 kernel32.lib user32.lib
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <d3d11.h>
+#include <d3d11_4.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+// Header-only, ships with the Windows SDK, adds no lib to the link line. It is
+// here for one call: the optical flow self-check reads back an R16G16_FLOAT
+// texture and has to decode halves, subnormals included -- a UV delta below one
+// pixel at 3840 wide is subnormal, which is exactly the regime this whole path
+// exists for, so a hand-rolled decoder would be wrong in the only case that
+// matters.
+#include <DirectXPackedVector.h>
+#include <cassert>
+#include <cstdio>
+#include <cstdarg>
+#include <cstdint>
+#pragma comment(lib, "version.lib")
+
+// Kept in step with version.rc, which is where ReShade's overlay reads it from.
+#define BRIDGE_VERSION "1.3.0"
+
+extern "C" __declspec(dllexport) const char *NAME =
+    "DLSS 5 Bridge " BRIDGE_VERSION;
+extern "C" __declspec(dllexport) const char *DESCRIPTION =
+    "Lets D3D12-only DLSS 5 add-ons run in a D3D11 game. Intercepts the game's "
+    "NVSDK_NGX_D3D11 evaluate, forwards it untouched, and mirrors the same "
+    "contract onto a second NGX session on its own D3D12 device -- which is "
+    "where a DLSS 5 neural-rendering add-on can insert itself. "
+    "Settings in dlss5-bridge.cfg, re-read while the game runs.";
+
+// ---------------------------------------------------------------------------
+// NGX declarations
+//
+// Deliberately mirrors the declaration order of NVIDIA's nvsdk_ngx.h. MSVC
+// emits same-name virtual overloads in reverse declaration order, which puts
+// Get(const char*, ID3D12Resource**) on vtable slot 0x48 -- the slot the
+// shipping NGX consumers call. Keeping the order identical means the compiler
+// reproduces NVIDIA's layout and no offset has to be hardcoded here.
+// ---------------------------------------------------------------------------
+
+struct ID3D12Resource;  // opaque, never dereferenced
+
+typedef int NVSDK_NGX_Result;
+static const NVSDK_NGX_Result NGX_SUCCESS = 1;
+
+struct NVSDK_NGX_Handle { unsigned int Id; };
+
+struct NVSDK_NGX_Parameter
+{
+    virtual void Set(const char *InName, unsigned long long InValue) = 0;
+    virtual void Set(const char *InName, float InValue) = 0;
+    virtual void Set(const char *InName, double InValue) = 0;
+    virtual void Set(const char *InName, unsigned int InValue) = 0;
+    virtual void Set(const char *InName, int InValue) = 0;
+    virtual void Set(const char *InName, ID3D11Resource *InValue) = 0;
+    virtual void Set(const char *InName, ID3D12Resource *InValue) = 0;
+    virtual void Set(const char *InName, void *InValue) = 0;
+
+    virtual NVSDK_NGX_Result Get(const char *InName, unsigned long long *OutValue) const = 0;
+    virtual NVSDK_NGX_Result Get(const char *InName, float *OutValue) const = 0;
+    virtual NVSDK_NGX_Result Get(const char *InName, double *OutValue) const = 0;
+    virtual NVSDK_NGX_Result Get(const char *InName, unsigned int *OutValue) const = 0;
+    virtual NVSDK_NGX_Result Get(const char *InName, int *OutValue) const = 0;
+    virtual NVSDK_NGX_Result Get(const char *InName, ID3D11Resource **OutValue) const = 0;
+    virtual NVSDK_NGX_Result Get(const char *InName, ID3D12Resource **OutValue) const = 0;
+    virtual NVSDK_NGX_Result Get(const char *InName, void **OutValue) const = 0;
+
+    virtual void Reset() = 0;
+};
+
+typedef NVSDK_NGX_Result (*PFN_Evaluate)(ID3D11DeviceContext *, const NVSDK_NGX_Handle *,
+                                         const NVSDK_NGX_Parameter *, void *);
+typedef NVSDK_NGX_Result (*PFN_Create)(ID3D11DeviceContext *, int,
+                                       NVSDK_NGX_Parameter *, NVSDK_NGX_Handle **);
+
+// ---------------------------------------------------------------------------
+// Logging
+// ---------------------------------------------------------------------------
+
+static CRITICAL_SECTION g_log_cs;
+static char             g_log_path[MAX_PATH];
+static HMODULE          g_self;
+
+// Anything that means "your setup is wrong" also goes into ReShade's own log,
+// where its overlay shows it. People reliably post ReShade.log instead of this
+// add-on's, so the messages that matter should be in both.
+typedef void (*PFN_ReShadeLogMessage)(HMODULE, int, const char *);
+static PFN_ReShadeLogMessage g_reshade_log;
+static HMODULE               g_reshade_module;
+
+// Annotated so the compiler counts the conversions against the arguments. It is
+// unannotated varargs that let a config line ship with sixteen conversions and
+// fifteen values, printing a stack slot as ofa_perf in every log this project
+// has collected -- found by reading, because nothing warned.
+static void Log(_Printf_format_string_ const char *fmt, ...)
+{
+    char line[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnprintf_s(line, sizeof(line), _TRUNCATE, fmt, ap);
+    va_end(ap);
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+
+    // A per-frame message that nobody stopped can fill a disk on someone else's
+    // machine. Bound the file so the worst case is a truncated log, not that.
+    static long   written = 0;
+    static bool   capped  = false;
+    const  long   kCap    = 8 * 1024 * 1024;
+
+    EnterCriticalSection(&g_log_cs);
+    if (!capped)
+    {
+        FILE *f = nullptr;
+        if (fopen_s(&f, g_log_path, "a") == 0 && f != nullptr)
+        {
+            written += fprintf(f, "%02u:%02u:%02u.%03u  %s\n", st.wHour, st.wMinute,
+                               st.wSecond, st.wMilliseconds, line);
+            if (written > kCap)
+            {
+                fprintf(f, "\n--- log capped at 8 MB. Something is repeating every "
+                           "frame; the lines above still say what. ---\n");
+                capped = true;
+            }
+            fclose(f);
+        }
+    }
+    LeaveCriticalSection(&g_log_cs);
+}
+
+// Same as Log, but the message is also raised in ReShade so the user sees it in
+// the overlay without having to find a file. Reserved for conditions that stop
+// the bridge working -- routine progress stays in this add-on's own log.
+static void Warn(const char *fmt, ...)
+{
+    char line[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnprintf_s(line, sizeof(line), _TRUNCATE, fmt, ap);
+    va_end(ap);
+
+    Log("%s", line);
+
+    if (g_reshade_log != nullptr)
+    {
+        char tagged[1100];
+        _snprintf_s(tagged, sizeof(tagged), _TRUNCATE, "[DLSS 5 Bridge] %s", line);
+        g_reshade_log(g_reshade_module, 1 /* error */, tagged);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Crash reporting
+//
+// Reports so far have all ended the same way: a log that simply stops, with no
+// way to tell whether the game died there or the file was just truncated when
+// it was copied. These three pieces answer that without having to ask.
+//
+// The breadcrumb names what was last being attempted, the filter records where
+// a fatal exception actually landed and in whose code, and the next run says
+// whether the previous one ended cleanly.
+// ---------------------------------------------------------------------------
+
+static const char *volatile g_where = "starting up";
+
+static void Breadcrumb(const char *what) { g_where = what; }
+
+static LPTOP_LEVEL_EXCEPTION_FILTER g_prev_filter;
+
+// Defined with the hook table below; a module unloaded after being hooked is
+// no longer a module, but its base is still recorded there.
+static void NameHookedLayerAt(const void *base, wchar_t *out, size_t cch);
+
+static LONG WINAPI CrashFilter(EXCEPTION_POINTERS *ep)
+{
+    const void *addr = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+    const DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
+
+    // Whose code faulted matters more than the address itself: it separates a
+    // bug in here from one in the game, the driver, or another add-on.
+    wchar_t owner[MAX_PATH] = L"unknown";
+    HMODULE mod = nullptr;
+    if (addr != nullptr &&
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCWSTR>(addr), &mod) && mod != nullptr)
+        GetModuleFileNameW(mod, owner, MAX_PATH);
+
+    // "unknown" on its own is not an answer, and it is the answer that arrives
+    // whenever the faulting code has been unloaded or was mapped without being
+    // registered as a module -- both of which say something specific.
+    if (mod == nullptr && addr != nullptr)
+    {
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (VirtualQuery(addr, &mbi, sizeof(mbi)) == sizeof(mbi))
+        {
+            if (mbi.State == MEM_FREE)
+                wcscpy_s(owner, L"memory that is no longer mapped -- the code that "
+                                L"faulted has been unloaded");
+            else
+            {
+                // A module hooked earlier can be unloaded while its base is still
+                // recorded here. GetModuleHandleEx finds nothing; the base does.
+                NameHookedLayerAt(mbi.AllocationBase, owner, MAX_PATH);
+
+                if (wcscmp(owner, L"unknown") == 0)
+                    if (HMODULE k32 = GetModuleHandleW(L"kernel32.dll"))
+                        if (auto mapped = reinterpret_cast<DWORD (WINAPI *)(HANDLE, LPVOID, LPWSTR, DWORD)>(
+                                GetProcAddress(k32, "K32GetMappedFileNameW")))
+                            if (mapped(GetCurrentProcess(), const_cast<void *>(addr), owner, MAX_PATH) == 0)
+                                wcscpy_s(owner, L"unknown");
+            }
+        }
+    }
+
+    Log("");
+    // A marker the next run looks for. Recording a crash when one actually
+    // happens is reliable; inferring one from a missing clean-exit marker is
+    // not, because plenty of games terminate without ever running DLL detach.
+    Log("### CRASH RECORDED ###");
+    Log("  exception 0x%08X at %p", code, addr);
+    Log("  in: %ls", owner);
+    Log("  this add-on was last doing: %s", g_where);
+    Log("  %s", mod == g_self ? "That address is inside this add-on, so this one is on me."
+                              : "That address is not in this add-on.");
+    Log("#####################################################");
+
+    // Always chain: games install their own crash handlers and this must not
+    // replace them.
+    return g_prev_filter != nullptr ? g_prev_filter(ep) : EXCEPTION_CONTINUE_SEARCH;
+}
+
+
+// ---------------------------------------------------------------------------
+// Inline hook
+//
+// 14-byte absolute jump, no trampoline: the original bytes are restored around
+// the forwarded call and the patch is written back afterwards. That avoids
+// needing a length disassembler to relocate the prologue.
+//
+// Every write re-acquires and then restores page protection rather than leaving
+// the page writable. The D3D11 and D3D12 NGX entry points sit within a few
+// hundred bytes of each other, so another add-on hooking the D3D12 side (RenoDX
+// uses Detours there) shares this page and will reset its protection when it is
+// done. Assuming the page stays writable would fault the moment that happens.
+// ---------------------------------------------------------------------------
+
+struct Hook
+{
+    BYTE *target;
+    BYTE  saved[14];
+    BYTE  patch[14];
+    bool  active;
+};
+
+// Several modules can export the NGX D3D11 API at the same time: a game or mod
+// that links NGX, the driver's loader beneath it, and the feature snippet
+// beneath that. Which one the caller actually enters is not knowable from the
+// outside -- Baldur's Gate 3 calls its own exports, Skyrim's upscaler links NGX
+// statically and calls straight into nvngx_dlss.dll, never touching the loader.
+// Earlier builds tried to pick the right layer by name and got it wrong twice.
+// Hook every layer instead and let the outermost call win; see g_nest below.
+//
+// Twelve because the same snippet can be mapped more than once: Baldur's Gate 3
+// alone reaches six, with nvngx_dlss.dll appearing at two different bases.
+static const int kMaxLayers = 12;
+
+struct Layer
+{
+    HMODULE mod;
+    Hook    eval;
+    Hook    eval_c;
+    Hook    create;
+
+    // The Vulkan NGX API, hooked in the same layer slot and by the same
+    // mechanism. CreateFeature1 is a third class rather than a variant of
+    // CreateFeature: it is a distinct export at a distinct address and it
+    // prepends a VkDevice, so a game reaching DLSS through it while only
+    // CreateFeature is patched would be unobserved.
+    Hook    vk_eval;
+    Hook    vk_eval_c;
+    Hook    vk_create;
+    Hook    vk_create1;
+};
+
+// Whether the Vulkan mirror is switched on, read once at attach out of
+// dlss5-bridge.cfg. It decides whether four foreign entry points get
+// fourteen bytes written into them, so it is a launch-time decision and not a
+// per-frame one. Kept out of BridgeCfg deliberately: bridge.inc is the file the
+// nine shipped D3D11 titles run on, and its config report line stays byte for
+// byte what those titles' logs already carry.
+static int              g_vk_mirror;
+
+static Layer            g_layer[kMaxLayers];
+static volatile LONG    g_layer_count;
+
+// Modules already examined and rejected. Without this the scan re-decides them
+// on every library load and says so each time -- file writes under the loader
+// lock, dozens of them during a startup, in a process the loader lock is
+// serialising. Escape from Tarkov and The Elder Scrolls Online both showed the
+// same line forty times before anything else happened.
+// Set when the host executable's own NGX exports were left alone, so the idle
+// diagnosis can name it rather than leaving the reader to guess.
+static HMODULE          g_deferred_exe;
+static bool             g_force_exe;
+
+static HMODULE          g_rejected[64];
+static volatile LONG    g_rejected_count;
+
+static bool AlreadyRejected(HMODULE m)
+{
+    for (LONG i = 0; i < g_rejected_count; ++i)
+        if (g_rejected[i] == m) return true;
+    return false;
+}
+
+// The host executable is skipped first and hooked only if nothing else carries
+// the calls. Undoing one rejection is what makes that reversible.
+static void ForgetRejected(HMODULE m)
+{
+    for (LONG i = 0; i < g_rejected_count; ++i)
+        if (g_rejected[i] == m)
+        {
+            g_rejected[i] = g_rejected[g_rejected_count - 1];
+            g_rejected_count = g_rejected_count - 1;
+            return;
+        }
+}
+
+static void RememberRejected(HMODULE m)
+{
+    if (g_rejected_count < static_cast<LONG>(_countof(g_rejected)))
+        g_rejected[g_rejected_count++] = m;
+}
+static CRITICAL_SECTION g_hook_cs;
+
+// Depth of NGX calls this thread is currently inside. Only the outermost is the
+// caller's; anything nested is NGX talking to itself, with parameters it has
+// already rewritten for its own use. Reading those as if they were the game's
+// is what made 1.0.5 necessary.
+static __declspec(thread) int g_nest;
+
+struct NestGuard
+{
+    NestGuard()  { ++g_nest; }
+    ~NestGuard() { --g_nest; }
+};
+
+static bool WriteCode(void *dst, const void *src, size_t len)
+{
+    DWORD old = 0;
+    if (!VirtualProtect(dst, len, PAGE_EXECUTE_READWRITE, &old))
+        return false;
+    memcpy(dst, src, len);
+    VirtualProtect(dst, len, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), dst, len);
+    return true;
+}
+
+static bool HookInstall(Hook &h, void *target, void *detour)
+{
+    h.target = static_cast<BYTE *>(target);
+    memcpy(h.saved, h.target, sizeof(h.saved));
+
+    // jmp qword ptr [rip+0]; <8-byte absolute address>
+    h.patch[0] = 0xFF;
+    h.patch[1] = 0x25;
+    h.patch[2] = h.patch[3] = h.patch[4] = h.patch[5] = 0x00;
+    memcpy(h.patch + 6, &detour, sizeof(detour));
+
+    if (!WriteCode(h.target, h.patch, sizeof(h.patch)))
+        return false;
+
+    h.active = true;
+    return true;
+}
+
+static void HookRemove(Hook &h)
+{
+    if (!h.active) return;
+    WriteCode(h.target, h.saved, sizeof(h.saved));
+}
+
+static void HookRestore(Hook &h)
+{
+    if (!h.active) return;
+    WriteCode(h.target, h.patch, sizeof(h.patch));
+}
+
+// ---------------------------------------------------------------------------
+// Parameter dumping
+// ---------------------------------------------------------------------------
+
+static const char *FormatName(DXGI_FORMAT f)
+{
+    switch (f)
+    {
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:    return "R16G16B16A16_FLOAT";
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: return "R16G16B16A16_TYPELESS";
+    case DXGI_FORMAT_R11G11B10_FLOAT:       return "R11G11B10_FLOAT";
+    case DXGI_FORMAT_R10G10B10A2_UNORM:     return "R10G10B10A2_UNORM";
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:  return "R10G10B10A2_TYPELESS";
+    case DXGI_FORMAT_R8G8B8A8_UNORM:        return "R8G8B8A8_UNORM";
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:     return "R8G8B8A8_TYPELESS";
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:    return "R32G32B32A32_FLOAT";
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS: return "R32G32B32A32_TYPELESS";
+    case DXGI_FORMAT_R16_FLOAT:             return "R16_FLOAT";
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:   return "R8G8B8A8_UNORM_SRGB";
+    case DXGI_FORMAT_B8G8R8A8_UNORM:        return "B8G8R8A8_UNORM";
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:     return "B8G8R8A8_TYPELESS";
+    case DXGI_FORMAT_R16G16_FLOAT:          return "R16G16_FLOAT";
+    case DXGI_FORMAT_R16G16_TYPELESS:       return "R16G16_TYPELESS";
+    case DXGI_FORMAT_R32_FLOAT:             return "R32_FLOAT";
+    // The Vulkan mirror's depth slot when the game's depth aspect arrives packed.
+    // Without this line the one message that reports failing to create it says
+    // "unnamed", which is a refusal that cannot name what it refused.
+    case DXGI_FORMAT_R32_UINT:              return "R32_UINT";
+    case DXGI_FORMAT_R32_TYPELESS:          return "R32_TYPELESS";
+    case DXGI_FORMAT_D32_FLOAT:             return "D32_FLOAT";
+    case DXGI_FORMAT_R24G8_TYPELESS:        return "R24G8_TYPELESS";
+    case DXGI_FORMAT_R32G8X24_TYPELESS:     return "R32G8X24_TYPELESS";
+    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: return "R24_UNORM_X8_TYPELESS";
+    case DXGI_FORMAT_R16_UNORM:             return "R16_UNORM";
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:  return "D32_FLOAT_S8X24_UINT";
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: return "R32_FLOAT_X8X24_TYPELESS";
+    case DXGI_FORMAT_R16_TYPELESS:          return "R16_TYPELESS";
+    case DXGI_FORMAT_D16_UNORM:             return "D16_UNORM";
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:     return "D24_UNORM_S8_UINT";
+    case DXGI_FORMAT_R8_UNORM:              return "R8_UNORM";
+    default:                                return "unnamed";
+    }
+}
+
+// A typeless texture carries no interpretation of its bits, so nothing can build
+// a shader resource view or a typed UAV over it. The bridge used to give its
+// shared copies whatever format the game used, typeless included, and a DLSS 5
+// add-on then refused the result: "DLSS output format 1 is not a supported typed
+// codec format". Escape from Tarkov hands DLSS an R32G32B32A32_TYPELESS colour
+// buffer and an R16G16_TYPELESS motion vector buffer, so the bridge delivered
+// frames perfectly and the neural pass never ran on any of them.
+//
+// The copy is given the natural typed format of the same typeless family.
+// CopyResource checks the family, not the exact format, so it stays legal in
+// both directions, and the far side gets something it can actually view.
+static DXGI_FORMAT TypedFormat(DXGI_FORMAT f)
+{
+    switch (f)
+    {
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    case DXGI_FORMAT_R32G32B32_TYPELESS:    return DXGI_FORMAT_R32G32B32_FLOAT;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R32G32_TYPELESS:       return DXGI_FORMAT_R32G32_FLOAT;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:  return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:     return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:     return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS:     return DXGI_FORMAT_B8G8R8X8_UNORM;
+    case DXGI_FORMAT_R16G16_TYPELESS:       return DXGI_FORMAT_R16G16_FLOAT;
+    case DXGI_FORMAT_R32_TYPELESS:          return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_R8G8_TYPELESS:         return DXGI_FORMAT_R8G8_UNORM;
+    case DXGI_FORMAT_R16_TYPELESS:          return DXGI_FORMAT_R16_FLOAT;
+    case DXGI_FORMAT_R8_TYPELESS:           return DXGI_FORMAT_R8_UNORM;
+    default:                                return f;
+    }
+}
+
+// The decisive field for a zero-copy bridge. Anything other than "none" means
+// the texture can be opened on a second device without an intermediate copy.
+static const char *ShareText(UINT misc)
+{
+    if (misc & D3D11_RESOURCE_MISC_SHARED_NTHANDLE)    return "  <== SHARED_NTHANDLE";
+    if (misc & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)  return "  <== SHARED_KEYEDMUTEX";
+    if (misc & D3D11_RESOURCE_MISC_SHARED)             return "  <== SHARED";
+    return "  (not shared)";
+}
+
+// Defined in bridge.inc, included further down.
+static const char *NgxResultName(NVSDK_NGX_Result r);
+
+static void DumpTexture(const NVSDK_NGX_Parameter *p, const char *key)
+{
+    ID3D11Resource *res = nullptr;
+    NVSDK_NGX_Result r = p->Get(key, &res);
+    if (r != NGX_SUCCESS || res == nullptr)
+    {
+        // Printed by name and in hex. As a signed decimal this read
+        // -1160773616 in every log ever collected, which is 0xBAD00010,
+        // UnsupportedParameter -- and nobody recognised it as a result code.
+        // A recognised key the game left empty and a key this runtime has never
+        // heard of are different answers, and "absent (Success)" read as neither.
+        if (r == NGX_SUCCESS)
+            Log("    %-34s  not set by the game", key);
+        else
+            Log("    %-34s  no such key here (%s, 0x%08X)", key, NgxResultName(r), r);
+        return;
+    }
+
+    ID3D11Texture2D *tex = nullptr;
+    if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&tex))) &&
+        tex != nullptr)
+    {
+        D3D11_TEXTURE2D_DESC d;
+        tex->GetDesc(&d);
+        Log("    %-22s  %p  %ux%u  fmt=%u %s  mips=%u arr=%u samp=%u usage=%u "
+            "bind=0x%X cpu=0x%X misc=0x%X%s",
+            key, static_cast<void *>(res), d.Width, d.Height, d.Format, FormatName(d.Format),
+            d.MipLevels, d.ArraySize, d.SampleDesc.Count, d.Usage, d.BindFlags,
+            d.CPUAccessFlags, d.MiscFlags, ShareText(d.MiscFlags));
+        tex->Release();
+    }
+    else
+    {
+        D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+        res->GetType(&dim);
+        Log("    %-22s  %p  not a Texture2D (dimension=%d)", key, static_cast<void *>(res), dim);
+    }
+}
+
+static void DumpUInt(const NVSDK_NGX_Parameter *p, const char *key)
+{
+    unsigned int v = 0;
+    if (p->Get(key, &v) == NGX_SUCCESS)
+        Log("    %-40s = %u", key, v);
+}
+
+static void DumpInt(const NVSDK_NGX_Parameter *p, const char *key)
+{
+    int v = 0;
+    if (p->Get(key, &v) == NGX_SUCCESS)
+        Log("    %-40s = %d", key, v);
+}
+
+static void DumpFloat(const NVSDK_NGX_Parameter *p, const char *key)
+{
+    float v = 0.0f;
+    if (p->Get(key, &v) == NGX_SUCCESS)
+        Log("    %-40s = %.6f", key, static_cast<double>(v));
+}
+
+// A loaded module that exports the NGX entry points but is neither the driver's
+// loader nor an nvngx_* snippet. Empty when there is none.
+static wchar_t g_ngx_proxy[MAX_PATH];
+
+// The running NVIDIA driver as 56094 for 560.94, or 0 on a non-NVIDIA adapter.
+// Read at the first DLSS call, used again when the capability table is dumped.
+static unsigned g_nv_driver;
+
+// The adapter and driver were only recorded when the D3D12 session opened, so a
+// game that dies before that -- The Elder Scrolls Online does -- left a report
+// with no machine in it at all. The game's own D3D11 device knows the adapter,
+// and by the first DLSS call it certainly exists.
+static void LogAdapterOnce(ID3D11Device *dev)
+{
+    static bool done = false;
+    if (done || dev == nullptr) return;
+    done = true;
+
+    IDXGIDevice  *dxgi = nullptr;
+    IDXGIAdapter *ad   = nullptr;
+    if (FAILED(dev->QueryInterface(__uuidof(IDXGIDevice),
+                                   reinterpret_cast<void **>(&dxgi))) || dxgi == nullptr)
+        return;
+    dxgi->GetAdapter(&ad);
+    dxgi->Release();
+    if (ad == nullptr) return;
+
+    DXGI_ADAPTER_DESC d = {};
+    ad->GetDesc(&d);
+    Log("  adapter: %ls  vram=%llu MB  vendor 0x%04X device 0x%04X subsys 0x%08X rev %u",
+        d.Description,
+        static_cast<unsigned long long>(d.DedicatedVideoMemory / (1024 * 1024)),
+        d.VendorId, d.DeviceId, d.SubSysId, d.Revision);
+
+    LARGE_INTEGER umd = {};
+    if (SUCCEEDED(ad->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd)))
+    {
+        const unsigned f3 = static_cast<unsigned>((umd.LowPart >> 16) & 0xFFFF);
+        const unsigned f4 = static_cast<unsigned>(umd.LowPart & 0xFFFF);
+        Log("  driver: %u.%u.%u.%u",
+            static_cast<unsigned>((umd.HighPart >> 16) & 0xFFFF),
+            static_cast<unsigned>(umd.HighPart & 0xFFFF), f3, f4);
+
+        // NVIDIA's own version is the last digit of the third field followed by
+        // the fourth: 32.0.15.6094 is 560.94 and 32.0.16.1656 is 616.56, both
+        // confirmed against the version ReShade prints in the same two logs.
+        // Reports arrive with the Windows number, discussions use NVIDIA's, and
+        // nothing here translated between them.
+        if (d.VendorId == 0x10DE)
+        {
+            const unsigned nv = (f3 % 10u) * 10000u + f4;
+            g_nv_driver = nv;
+            Log("  NVIDIA driver %u.%02u", nv / 100u, nv % 100u);
+
+            // Bumped when a release is verified on a newer driver. Older is not
+            // a fault by itself -- it is the first thing worth ruling out when
+            // an NGX feature will not create, and it is the one difference a
+            // reader cannot see without knowing what this was tested against.
+            const unsigned kVerifiedOn = 61656u;   // 616.56
+            if (nv < kVerifiedOn)
+                Log("  this driver is older than the %u.%02u this add-on is verified on. "
+                    "DLSS itself works far back, but neural rendering does not: Final "
+                    "Fantasy XIV on 560.94 could not create the feature and updating the "
+                    "driver fixed it. Update before investigating anything else.",
+                    kVerifiedOn / 100u, kVerifiedOn % 100u);
+        }
+    }
+    ad->Release();
+}
+
+static void DumpContext(ID3D11DeviceContext *ctx)
+{
+    if (ctx == nullptr) { Log("    context                 = null"); return; }
+
+    D3D11_DEVICE_CONTEXT_TYPE t = ctx->GetType();
+    Log("    context                 = %p  type=%s", static_cast<void *>(ctx),
+        t == D3D11_DEVICE_CONTEXT_IMMEDIATE ? "IMMEDIATE" : "DEFERRED  <== blocks a simple bridge");
+
+    ID3D11Device *dev = nullptr;
+    ctx->GetDevice(&dev);
+    if (dev == nullptr) return;
+
+    Log("    device                  = %p  feature_level=0x%04X",
+        static_cast<void *>(dev), dev->GetFeatureLevel());
+
+    // ID3D11Device5 is required to create a fence that can be shared with a
+    // D3D12 queue, which any copy-based bridge would need.
+    ID3D11Device5 *dev5 = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11Device5), reinterpret_cast<void **>(&dev5))) &&
+        dev5 != nullptr)
+    {
+        Log("    ID3D11Device5           = yes (shared fences available)");
+        dev5->Release();
+    }
+    else
+    {
+        Log("    ID3D11Device5           = NO (no shared fence support)");
+    }
+
+    dev->Release();
+}
+
+static void DumpEvaluate(ID3D11DeviceContext *ctx, const NVSDK_NGX_Handle *handle,
+                         const NVSDK_NGX_Parameter *p, long n)
+{
+    Log("--- EvaluateFeature #%ld  handle=%p params=%p  thread %lu ---", n,
+        static_cast<const void *>(handle), static_cast<const void *>(p),
+        GetCurrentThreadId());
+
+    DumpContext(ctx);
+    if (p == nullptr) { Log("    params is null"); return; }
+
+    Log("  resources:");
+    DumpTexture(p, "Color");
+    DumpTexture(p, "Output");
+    DumpTexture(p, "Depth");
+    DumpTexture(p, "MotionVectors");
+    DumpTexture(p, "ExposureTexture");
+    DumpTexture(p, "TransparencyMask");
+
+    // "BiasCurrentColorMask" is not an NGX key. The header spells it
+    // DLSS.Input.Bias.Current.Color.Mask, so every "absent" this line has
+    // reported since it was written was a probe of a name nothing sets: whether
+    // any title supplies a bias mask is still unknown. The reactive mask is what
+    // a game marks its unstable pixels with -- particles, muzzle flashes,
+    // water -- and a DLSS that never receives it accumulates history over them.
+    DumpTexture(p, "DLSS.Input.Bias.Current.Color.Mask");
+
+    // The transparency layer arrived in a later SDK than the mask above and is
+    // probed for the same reason: to find out whether anything sets it before
+    // deciding whether it is worth mirroring.
+    DumpTexture(p, "DLSS.TransparencyLayer");
+    DumpTexture(p, "DLSS.TransparencyLayerOpacity");
+    DumpTexture(p, "DLSS.TransparencyLayerMvecs");
+
+    // Set by Ray Reconstruction and by nothing else. If one of these is present
+    // the evaluate is a denoise, not an upscale, and the bridge stands aside for
+    // it -- so a log that shows them also shows why nothing was mirrored.
+    DumpTexture(p, "NormalRoughness");
+    DumpTexture(p, "DiffuseAlbedo");
+    DumpTexture(p, "SpecularAlbedo");
+    DumpTexture(p, "SpecularHitDistance");
+
+    Log("  scalars:");
+    DumpUInt(p, "Width");
+    DumpUInt(p, "Height");
+    DumpUInt(p, "OutWidth");
+    DumpUInt(p, "OutHeight");
+    DumpUInt(p, "DLSS.Render.Subrect.Dimensions.Width");
+    DumpUInt(p, "DLSS.Render.Subrect.Dimensions.Height");
+    DumpUInt(p, "DLSS.Input.Color.Subrect.Base.X");
+    DumpUInt(p, "DLSS.Input.Color.Subrect.Base.Y");
+    DumpUInt(p, "DLSS.Input.Depth.Subrect.Base.X");
+    DumpUInt(p, "DLSS.Input.Depth.Subrect.Base.Y");
+    DumpUInt(p, "DLSS.Input.MV.Subrect.Base.X");
+    DumpUInt(p, "DLSS.Input.MV.Subrect.Base.Y");
+    DumpUInt(p, "DLSS.Output.Subrect.Base.X");
+    DumpUInt(p, "DLSS.Output.Subrect.Base.Y");
+    DumpFloat(p, "MV.Scale.X");
+    DumpFloat(p, "MV.Scale.Y");
+    DumpFloat(p, "Jitter.Offset.X");
+    DumpFloat(p, "Jitter.Offset.Y");
+    DumpFloat(p, "Sharpness");
+    DumpFloat(p, "DLSS.Pre.Exposure");
+    DumpFloat(p, "DLSS.Exposure.Scale");
+    DumpInt(p, "Reset");
+    DumpInt(p, "DLSS.Feature.Create.Flags");
+    DumpInt(p, "PerfQualityValue");
+}
+
+// ---------------------------------------------------------------------------
+// D3D12 NGX feasibility test
+//
+// Runs once. Asks the single question that decides whether a D3D11 -> D3D12 NGX
+// bridge is possible at all: can a second NGX session be initialised on a D3D12
+// device inside a process where NGX is already live on D3D11, and can a DLSS
+// feature be created on it?
+//
+// If this fails, no bridge architecture -- copy-based or d3d11on12 -- can work,
+// because both end at the same NVSDK_NGX_D3D12_CreateFeature call.
+//
+// Side benefit: that call is the one RenoDX's DLSS 5 add-on detours, so when the
+// add-on is present its own log lines reveal whether it engages.
+// ---------------------------------------------------------------------------
+
+typedef HRESULT (WINAPI *PFN_D3D12CreateDevice_)(IUnknown *, D3D_FEATURE_LEVEL, REFIID, void **);
+
+// Argument order taken from the disassembly of _nvngx.dll, not from memory.
+// In Init_Ext the fourth argument is read as a 32-bit value (mov ebp,r9d) and
+// the fifth as a qword, so the version precedes the FeatureCommonInfo pointer.
+// Init_ProjectID follows the same pattern in its stack arguments.
+typedef NVSDK_NGX_Result (*PFN_Init_ProjectID)(const char *, int, const char *, const wchar_t *,
+                                               ID3D12Device *, int, const void *);
+typedef NVSDK_NGX_Result (*PFN_Init_Ext)(unsigned long long, const wchar_t *, ID3D12Device *,
+                                         int, const void *);
+typedef NVSDK_NGX_Result (*PFN_GetCapabilityParameters)(NVSDK_NGX_Parameter **);
+typedef NVSDK_NGX_Result (*PFN_AllocateParameters)(NVSDK_NGX_Parameter **);
+typedef NVSDK_NGX_Result (*PFN_D3D12CreateFeature)(ID3D12GraphicsCommandList *, int,
+                                                   NVSDK_NGX_Parameter *, NVSDK_NGX_Handle **);
+typedef NVSDK_NGX_Result (*PFN_D3D12EvaluateFeature)(ID3D12GraphicsCommandList *,
+                                                     const NVSDK_NGX_Handle *,
+                                                     const NVSDK_NGX_Parameter *, void *);
+typedef NVSDK_NGX_Result (*PFN_D3D12ReleaseFeature)(NVSDK_NGX_Handle *);
+
+#include "bridge.h"
+
+static volatile LONG g_probe_done = 0;
+
+typedef BOOL (WINAPI *PFN_EnumProcessModules)(HANDLE, HMODULE *, DWORD, LPDWORD);
+
+// A game that ships DLSS has already loaded the driver's NGX loader long before
+// this add-on looks for it -- the game's own NVSDK_NGX_D3D11_Init pulls it in.
+// A game that ships no DLSS never does, and the synthetic contract is for
+// exactly those games: Skyrim Special Edition on 2026-08-30 armed the synthetic
+// path, built the contract, opened the D3D12 session and then found nothing
+// exporting NVSDK_NGX_D3D12_Init_Ext, because nobody had loaded NGX.
+//
+// The driver publishes where it lives, for this purpose. NGXCore\FullPath is the
+// directory the loader and its snippets sit in, and it is what NGX's own
+// bootstrap reads. Loading it from anywhere else would be guessing at a path
+// under DriverStore that changes with every driver.
+//
+// Called only from the synthetic path. The mirror path must NOT do this: there,
+// nothing exporting NGX means the game never called DLSS, which is a fact worth
+// reporting rather than one to paper over by loading NGX on the game's behalf.
+static bool EnsureNgxLoaderLoaded()
+{
+    static bool tried;
+    static bool ok;
+    if (tried) return ok;
+    tried = true;
+
+    wchar_t dir[MAX_PATH] = {};
+    DWORD   cb = sizeof(dir);
+    const LSTATUS r = RegGetValueW(HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore",
+        L"FullPath", RRF_RT_REG_SZ, nullptr, dir, &cb);
+    if (r != ERROR_SUCCESS || dir[0] == 0)
+    {
+        Log("[bridge] NGXCore\\FullPath is not in the registry (%ld), so the driver's NGX "
+            "loader cannot be found. On an NVIDIA driver that supports DLSS it is always "
+            "there; its absence means either no NVIDIA driver or one too old.", r);
+        return false;
+    }
+
+    wchar_t path[MAX_PATH] = {};
+    _snwprintf_s(path, _TRUNCATE, L"%ls\\_nvngx.dll", dir);
+    const HMODULE m = LoadLibraryW(path);
+    if (m == nullptr)
+    {
+        Log("[bridge] the driver's NGX loader is registered at %ls but did not load (%lu).",
+            path, GetLastError());
+        return false;
+    }
+    Log("[bridge] the game loaded no NGX of its own, so the driver's loader was loaded "
+        "directly from %ls. This happens only on the synthetic path: a game with its own "
+        "DLSS has already brought NGX in.", path);
+    ok = true;
+    return true;
+}
+
+static HMODULE FindNgxLoader()
+{
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    auto enum_modules =
+        reinterpret_cast<PFN_EnumProcessModules>(GetProcAddress(k32, "K32EnumProcessModules"));
+    if (enum_modules == nullptr) return nullptr;
+
+    HMODULE mods[1024];
+    DWORD   needed = 0;
+    if (!enum_modules(GetCurrentProcess(), mods, sizeof(mods), &needed)) return nullptr;
+
+    // Taking the first module that exports these was wrong. Prey 2017 loads a
+    // third-party WINMM.dll that exports the NGX D3D12 entry points too, it is
+    // enumerated before the driver's own loader because it comes from the game
+    // folder, and calling its Init_Ext faulted -- while the DLSS 5 add-on had
+    // meanwhile hooked the driver's copy, so the two were not even talking about
+    // the same NGX. NVIDIA's loader is named _nvngx.dll wherever it lives, so
+    // that name wins; a game-folder proxy under the same name still wins over an
+    // unrelated wrapper, which is right, because that is the one the game reaches.
+    HMODULE first = nullptr;
+    g_ngx_proxy[0] = 0;
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        for (DWORD i = 0; i < needed / sizeof(HMODULE); ++i)
+        {
+            if (GetProcAddress(mods[i], "NVSDK_NGX_D3D12_Init_ProjectID") == nullptr ||
+                GetProcAddress(mods[i], "NVSDK_NGX_D3D12_CreateFeature") == nullptr)
+                continue;
+
+            wchar_t path[MAX_PATH] = {};
+            GetModuleFileNameW(mods[i], path, MAX_PATH);
+            const wchar_t *leaf = wcsrchr(path, (wchar_t)92);   // backslash
+            leaf = leaf != nullptr ? leaf + 1 : path;
+
+            if (pass == 0)
+            {
+                if (_wcsicmp(leaf, L"_nvngx.dll") != 0)
+                {
+                    if (first == nullptr) first = mods[i];
+                    // Remembered so a later failure can name it. A module that
+                    // is neither the driver's loader nor an nvngx_* snippet, yet
+                    // exports the NGX entry points, is a proxy standing in for
+                    // NGX -- OptiScaler installed as winmm.dll is one, and it
+                    // patches code inside the driver's module as well.
+                    if (g_ngx_proxy[0] == 0 && _wcsnicmp(leaf, L"nvngx", 5) != 0)
+                        wcsncpy_s(g_ngx_proxy, path, _TRUNCATE);
+                    continue;
+                }
+                Log("[bridge] NGX D3D12 entry points taken from %ls", path);
+                return mods[i];
+            }
+            // Second pass: no driver loader is present under its own name.
+            Log("[bridge] no _nvngx.dll is loaded; NGX D3D12 entry points taken from "
+                "%ls instead. A module that is not NVIDIA's loader exporting these is "
+                "worth noting if the session then fails.", path);
+            return mods[i];
+        }
+        if (pass == 0 && first == nullptr) break;
+    }
+    return first;
+}
+
+// Every NGX entry point below is called through a guarded wrapper. These are
+// undocumented exports reached with signatures recovered from disassembly; a
+// wrong guess must land in the log, not take the game down. Each wrapper is its
+// own function with no C++ objects so __try is legal and no unwinding is needed.
+#define NGX_EXCEPTION_MARKER 0x7FFFFFFF
+
+// Where the last guarded call faulted, and whose module owns that address.
+// GetExceptionCode() alone gave every fault the same log line, so three
+// competing explanations for Prey 2017 all produced identical evidence. The
+// filter runs before the stack unwinds, which is the only place the address is
+// available. NameFaultOwner uses the same lookup the crash reporter does.
+static void *g_last_fault_at;
+
+static int CaptureFault(EXCEPTION_POINTERS *ep)
+{
+    g_last_fault_at = ep != nullptr && ep->ExceptionRecord != nullptr
+                    ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+// Fills out with the module owning the last fault, or a description of why no
+// module owns it. Returns false when there was no address to resolve.
+static bool NameFaultOwner(wchar_t *out, size_t n)
+{
+    if (g_last_fault_at == nullptr) return false;
+    HMODULE mod = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCWSTR>(g_last_fault_at), &mod) && mod != nullptr)
+    {
+        wchar_t path[MAX_PATH] = {};
+        GetModuleFileNameW(mod, path, MAX_PATH);
+        // The offset is what a symbol file can be matched against; the absolute
+        // address changes every run and is useless to the module's author.
+        _snwprintf_s(out, n, _TRUNCATE, L"%ls +0x%llX", path,
+                     static_cast<unsigned long long>(
+                         static_cast<const unsigned char *>(g_last_fault_at) -
+                         reinterpret_cast<const unsigned char *>(mod)));
+        return true;
+    }
+
+    // No owning module is itself an answer: code that has been unloaded, or a
+    // page mapped without being registered as a module, both land here.
+    wcsncpy_s(out, n, L"no loaded module owns that address", _TRUNCATE);
+    return true;
+}
+
+static NVSDK_NGX_Result SafeInitExt(PFN_Init_Ext fn, unsigned long long app_id,
+                                    const wchar_t *path, ID3D12Device *dev, int ver, DWORD *code)
+{
+    *code = 0;
+    __try { return fn(app_id, path, dev, ver, nullptr); }
+    __except (CaptureFault(GetExceptionInformation()))
+    { *code = GetExceptionCode(); return NGX_EXCEPTION_MARKER; }
+}
+
+static NVSDK_NGX_Result SafeInitProjectID(PFN_Init_ProjectID fn, const char *project,
+                                          const wchar_t *path, ID3D12Device *dev, int ver,
+                                          DWORD *code)
+{
+    *code = 0;
+    __try { return fn(project, 0 /* ENGINE_TYPE_CUSTOM */, "1.0", path, dev, ver, nullptr); }
+    __except (CaptureFault(GetExceptionInformation()))
+    { *code = GetExceptionCode(); return NGX_EXCEPTION_MARKER; }
+}
+
+
+static NVSDK_NGX_Result SafeAllocParams(PFN_AllocateParameters fn, NVSDK_NGX_Parameter **out, DWORD *code)
+{
+    *code = 0;
+    __try { return fn(out); }
+    __except (CaptureFault(GetExceptionInformation()))
+    { *code = GetExceptionCode(); return NGX_EXCEPTION_MARKER; }
+}
+
+static NVSDK_NGX_Result SafeGetCaps(PFN_GetCapabilityParameters fn, NVSDK_NGX_Parameter **out, DWORD *code)
+{
+    *code = 0;
+    __try { return fn(out); }
+    __except (CaptureFault(GetExceptionInformation()))
+    { *code = GetExceptionCode(); return NGX_EXCEPTION_MARKER; }
+}
+
+static NVSDK_NGX_Result SafeCreateFeature(PFN_D3D12CreateFeature fn, ID3D12GraphicsCommandList *list,
+                                          NVSDK_NGX_Parameter *p, NVSDK_NGX_Handle **out, DWORD *code)
+{
+    *code = 0;
+    __try { return fn(list, 1 /* SuperSampling */, p, out); }
+    __except (CaptureFault(GetExceptionInformation()))
+    { *code = GetExceptionCode(); return NGX_EXCEPTION_MARKER; }
+}
+
+
+
+// A detoured entry point no longer starts with its own prologue. Comparing what
+// is actually at the function address against the untouched bytes shows whether
+// another add-on's hook sits in front of the call this probe is about to make.
+static void LogEntryBytes(const char *label, void *fn)
+{
+    if (fn == nullptr) { Log("    %-34s <not exported>", label); return; }
+    const BYTE *p = static_cast<const BYTE *>(fn);
+    char hex[64];
+    int  n = 0;
+    for (int i = 0; i < 14; ++i)
+        n += _snprintf_s(hex + n, sizeof(hex) - n, _TRUNCATE, "%02X ", p[i]);
+    const bool detoured = (p[0] == 0xE9) || (p[0] == 0xFF && p[1] == 0x25) ||
+                          (p[0] == 0x48 && p[1] == 0xB8) || (p[0] == 0xEB);
+    Log("    %-34s %p  %s %s", label, fn, hex, detoured ? " <== DETOURED" : "");
+}
+
+// Defined in bridge.inc, which is included below this point.
+static const char *NgxResultName(NVSDK_NGX_Result r);
+
+static void DumpCapability(NVSDK_NGX_Parameter *caps)
+{
+    static const char *int_keys[] = {
+        "SuperSampling.Available",
+        "SuperSampling.NeedsUpdatedDriver",
+        "SuperSampling.MinDriverVersionMajor",
+        "SuperSampling.MinDriverVersionMinor",
+        "SuperSamplingDenoising.Available",
+        "SuperSamplingDenoising.NeedsUpdatedDriver",
+        "SuperSamplingDenoising.MinDriverVersionMajor",
+        "SuperSamplingDenoising.MinDriverVersionMinor",
+    };
+    bool denoising_answered = false;
+    int  denoising_available = 0;
+    int  min_major = 0, min_minor = 0;
+    for (const char *k : int_keys)
+    {
+        int v = 0;
+        NVSDK_NGX_Result r = caps->Get(k, &v);
+        if (r == NGX_SUCCESS) Log("      %-44s = %d", k, v);
+        else                  Log("      %-44s   query failed 0x%08X, %s", k, r,
+                                  NgxResultName(r));
+
+        if (_stricmp(k, "SuperSamplingDenoising.Available") == 0)
+        {
+            denoising_answered = (r == NGX_SUCCESS);
+            denoising_available = v;
+        }
+        else if (r == NGX_SUCCESS &&
+                 _stricmp(k, "SuperSamplingDenoising.MinDriverVersionMajor") == 0)
+            min_major = v;
+        else if (r == NGX_SUCCESS &&
+                 _stricmp(k, "SuperSamplingDenoising.MinDriverVersionMinor") == 0)
+            min_minor = v;
+    }
+
+    // This minimum belongs to SuperSamplingDenoising -- Ray Reconstruction, a
+    // 2023 feature -- and NOT to the neural-rendering feature a DLSS 5 add-on
+    // creates, which NGX exposes no capability key for at all. Being above this
+    // number says nothing about that one, and reading it as though it did is
+    // what led an analysis to clear a driver that was in fact the cause.
+    // Printed as the two fields the driver reports them in. Recomposing them into
+    // one number needs that field's convention, and padding the minor to the two
+    // digits an NVIDIA version uses turned a reported 537.2 into 537.02.
+    if (min_major > 0 && g_nv_driver > 0)
+        Log("[bridge]   %d.%d is this driver's stated minimum for Ray Reconstruction, "
+            "and the running driver is %u.%02u. Neural rendering is a later and "
+            "separate feature with no capability key of its own, so this line does "
+            "not speak for it.",
+            min_major, min_minor, g_nv_driver / 100u, g_nv_driver % 100u);
+
+    // The whole point of a DLSS 5 add-on is a neural-rendering feature on the
+    // D3D12 side, and when it will not create, the report says so in its own
+    // words while this log printed the reason in raw hexadecimal and left it at
+    // that. Final Fantasy XIV on driver 32.0.15.6094 answers the denoising
+    // capability query with UnsupportedParameter and the add-on's feature 18
+    // create fails with PlatformError. State what was read; the driver version
+    // is logged at the first DLSS call, a few lines above this one.
+    if (!denoising_answered)
+        Log("[bridge]   this driver does not carry the denoising capability key at all. "
+            "Final Fantasy XIV on 560.94 answered this query the same way, its DLSS 5 "
+            "add-on could not create a neural-rendering feature, and updating the "
+            "driver fixed it. Update the driver before looking anywhere else.");
+    else if (denoising_available == 0)
+        // This key is Ray Reconstruction's, and it does not speak for DLSS 5
+        // neural rendering -- feature 18 has no capability key of its own. The
+        // line here used to conclude that a neural-rendering feature "will not
+        // get one", which is false and was falsified in this project's own
+        // session on 2026-08-31: Skyrim Special Edition reported Available = 0
+        // on driver 616.56 and the DLSS 5 add-on then created feature 18 and
+        // evaluated it sixty times. State the reading; draw no conclusion from it.
+        Log("[bridge]   Ray Reconstruction is reported unavailable here. That says "
+            "nothing about DLSS 5 neural rendering, which has no capability key of "
+            "its own: this add-on has seen feature 18 created and evaluated on a "
+            "driver answering exactly this way.");
+}
+
+// bridge.inc prints this before D3D12CreateDevice, and the include comes long
+// before the definition.
+static void LogPrologue(const char *label, const BYTE *p);
+
+// Set around this add-on's own NGX initialisation. Hooking a module while NGX
+// is loading its snippets is what took Prey 2017 down.
+static volatile bool g_ngx_init_in_flight;
+static volatile bool g_scan_pending;
+
+#include "bridge.inc"
+
+
+// ---------------------------------------------------------------------------
+// Detours
+// ---------------------------------------------------------------------------
+
+// Defined with the idle report it withdraws.
+static void RetractIdleNote();
+static void TryInstallHooks();
+
+
+// Two builds of one NGX snippet in a single process is a configuration nobody
+// would notice by reading version lines one at a time. Escape from Tarkov runs
+// the game's own nvngx_dlss.dll at 310.7.129.0 and a hand-placed one at
+// 310.8.0.0, and it is the only reported title whose GPU is reset. That is not
+// a diagnosis, but 1.0.5 already fixed one fault caused by a hand-placed
+// snippet of a different build from the driver's, so the shape is worth naming
+// rather than leaving in two lines four hundred apart.
+struct SeenSnippet { wchar_t leaf[64]; char ver[48]; };
+static SeenSnippet   g_seen[24];
+static volatile LONG g_seen_count;
+
+static void NoteSnippetVersion(const wchar_t *leaf, const char *ver)
+{
+    for (LONG i = 0; i < g_seen_count; ++i)
+    {
+        if (_wcsicmp(g_seen[i].leaf, leaf) != 0) continue;
+        if (strcmp(g_seen[i].ver, ver) == 0) return;
+
+        Log("  *** %ls is loaded twice at different versions: %s and %s. One of "
+            "them was placed by hand. NGX loads one of the two for this add-on's "
+            "D3D12 session while the game uses the other, and a snippet that does "
+            "not match the driver has faulted before. Removing the hand-placed "
+            "copy leaves the game's own in use. ***",
+            leaf, g_seen[i].ver, ver);
+        return;
+    }
+    if (g_seen_count < static_cast<LONG>(_countof(g_seen)))
+    {
+        const LONG k = g_seen_count;
+        wcscpy_s(g_seen[k].leaf, leaf);
+        strcpy_s(g_seen[k].ver, ver);
+        g_seen_count = k + 1;
+    }
+}
+
+// Reads a file's VERSIONINFO. Every component in this stack is versioned and
+// distributed separately -- the driver's NGX loader, the feature snippets, the
+// DLSS 5 add-on -- and a report that names them without their versions cannot
+// be compared against a working machine.
+static bool FileVersionString(const wchar_t *path, char *out, size_t n)
+{
+    out[0] = '\0';
+    DWORD ignored = 0;
+    const DWORD size = GetFileVersionInfoSizeW(path, &ignored);
+    if (size == 0) return false;
+
+    void *buf = malloc(size);
+    if (buf == nullptr) return false;
+
+    bool ok = false;
+    if (GetFileVersionInfoW(path, 0, size, buf))
+    {
+        VS_FIXEDFILEINFO *fi = nullptr;
+        UINT len = 0;
+        if (VerQueryValueW(buf, L"\\", reinterpret_cast<void **>(&fi), &len) &&
+            fi != nullptr && len >= sizeof(VS_FIXEDFILEINFO))
+        {
+            sprintf_s(out, n, "%u.%u.%u.%u",
+                      HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS),
+                      HIWORD(fi->dwFileVersionLS), LOWORD(fi->dwFileVersionLS));
+            ok = true;
+        }
+    }
+    free(buf);
+    return ok;
+}
+
+// Logs a file's version next to its name, or says the file carries none.
+static void LogFileVersion(const wchar_t *dir, const wchar_t *leaf, const char *label)
+{
+    wchar_t path[MAX_PATH];
+    wcscpy_s(path, dir);
+    wcscat_s(path, leaf);
+
+    char ver[64];
+    if (FileVersionString(path, ver, sizeof(ver)))
+        Log("    %-26ls %s  version %s", leaf, label, ver);
+    else
+        Log("    %-26ls %s  (no version resource)", leaf, label);
+}
+
+// What the status panel says about this add-on's neighbours. Captured while the
+// log below is written rather than re-read when the panel draws: this runs once
+// at attach on the loader thread and cannot change afterwards, and the panel
+// runs on ReShade's UI thread on every frame the overlay is open. Doing file
+// I/O there to restate a fixed fact would be the wrong trade twice over. Written
+// before ReShade has presented once and read-only from then on, which is why no
+// lock guards them.
+static char g_panel_addons[768];
+static char g_panel_dlss5[1024];
+
+// strcat_s calls the invalid-parameter handler on overflow, which terminates the
+// process. These buffers are filled from a directory listing and a file, neither
+// of which has a bound this code sets, so appending has to be the kind that
+// stops rather than the kind that aborts. What does not fit is dropped: the log
+// beside it already carries every line in full.
+static void PanelAppend(char *buf, size_t n, const char *s)
+{
+    const size_t have = strlen(buf);
+    if (have + 2 >= n) return;
+    _snprintf_s(buf + have, n - have, _TRUNCATE, "%s\n", s);
+}
+
+// The DLSS 5 add-on keeps its own settings in ReShade.ini, and those settings
+// decide whether it does anything at all. Reading them here answers from the
+// log what previously needed a screenshot of its overlay: whether neural
+// rendering was even enabled, whether upscaling was requested, which depth
+// convention was chosen. Only keys this add-on's neighbour is known to write
+// are reported; nothing else in the file is touched or logged.
+static void LogReShadeConfig(const wchar_t *dir)
+{
+    wchar_t path[MAX_PATH];
+    wcscpy_s(path, dir);
+    wcscat_s(path, L"ReShade.ini");
+
+    FILE *f = nullptr;
+    if (_wfopen_s(&f, path, L"rb") != 0 || f == nullptr)
+    {
+        Log("  ReShade.ini: not next to this add-on, so the DLSS 5 add-on's own "
+            "settings could not be read.");
+        return;
+    }
+
+
+    char section[128] = "";
+    char line[512];
+    bool header = false;
+    while (fgets(line, sizeof(line), f) != nullptr)
+    {
+        char *b = line;
+        while (*b == ' ' || *b == '\t') ++b;
+        size_t l = strlen(b);
+        while (l > 0 && (b[l - 1] == '\n' || b[l - 1] == '\r' || b[l - 1] == ' ')) b[--l] = '\0';
+        if (l == 0) continue;
+
+        if (b[0] == '[')
+        {
+            strcpy_s(section, b);
+            continue;
+        }
+
+        // The whole of the DLSS 5 add-on's own section, rather than keys
+        // beginning NR: version 3.3.5 introduced EnableHooks, which decides
+        // whether it hooks anything at all, and a prefix filter would have left
+        // the single most important setting out of every report. The section
+        // name has to be exact -- "[RenoDX" also matches [renodx-preset1],
+        // which belongs to a different add-on and is forty lines of colour
+        // grading.
+        if (_stricmp(section, "[RenoDX.DLSS5]") != 0) continue;
+        if (strchr(b, '=') == nullptr) continue;
+
+        if (!header)
+        {
+            Log("  DLSS 5 add-on settings, read from ReShade.ini %s:", section);
+            header = true;
+        }
+        Log("    %s", b);
+        PanelAppend(g_panel_dlss5, sizeof(g_panel_dlss5), b);
+    }
+    fclose(f);
+
+    if (!header)
+        Log("  ReShade.ini holds no DLSS 5 add-on settings. Its overlay has "
+            "probably never been opened, so it is running on its defaults.");
+}
+
+
+// Handles created for a feature that is not DLSS super resolution. Their
+// parameter blocks are not an upscaling contract -- The Elder Scrolls Online
+// runs frame generation through the same D3D11 entry points -- so an evaluate
+// against one of these is forwarded and otherwise left alone. Only handles known
+// to be something else are rejected: an unrecognised handle still drives the
+// bridge, so a game whose feature was created before the hooks went in keeps
+// working exactly as before.
+static const NVSDK_NGX_Handle *g_other_feature[32];
+static volatile LONG           g_other_feature_count;
+
+static bool IsOtherFeature(const NVSDK_NGX_Handle *h)
+{
+    for (LONG i = 0; i < g_other_feature_count; ++i)
+        if (g_other_feature[i] == h) return true;
+    return false;
+}
+
+// A Ray Reconstruction evaluate hands over the same Color, Depth, MotionVectors
+// and Output as a super-resolution one, so the four resources this bridge reads
+// cannot tell the two apart. Mirroring a denoise onto a super-resolution feature
+// upscales input that is still noisy and then copies the result over the output
+// the game had already denoised: on screen that is indistinguishable from
+// denoising switched off.
+//
+// ForwardCreate already records every feature_id other than 1, so a denoiser
+// created through these hooks is recognised by handle and never reaches here.
+// This exists for the one case that table cannot cover -- a feature created
+// before the hooks went in -- which is exactly the case the comment above
+// g_other_feature says keeps driving the bridge.
+//
+// Only resource keys are probed. The matrices a denoiser also sets are float
+// arrays, and asking for one through a resource accessor answers a question
+// nobody asked. Both spellings are listed because a key this runtime does not
+// have answers UnsupportedParameter: a wrong name costs one failed call and can
+// only ever produce a false negative.
+static const char *const kDenoiserKeys[] = {
+    "NormalRoughness",       "DLSSD.NormalRoughness",
+    "DiffuseAlbedo",         "DLSSD.DiffuseAlbedo",
+    "SpecularAlbedo",        "DLSSD.SpecularAlbedo",
+    "SpecularHitDistance",   "DLSSD.SpecularHitDistance",
+    "SpecularMotionVectors", "DLSSD.SpecularMotionVectors",
+    "GBuffer.Normals",       "GBuffer.Roughness",
+};
+
+// Returns the key that matched, or nullptr. Probed on every evaluate rather than
+// cached against the handle: NGX recycles freed handle addresses, so a cache
+// keyed on one needs the same invalidation ForwardCreate carries for
+// g_other_feature -- and writing that table from the render thread while the
+// create path writes it too is a race this does not need. Twelve calls that
+// return a result code cost nothing beside a texture copy and a DLSS evaluate.
+static const char *DenoiserKeyPresent(const NVSDK_NGX_Parameter *p)
+{
+    if (p == nullptr) return nullptr;
+    for (size_t i = 0; i < _countof(kDenoiserKeys); ++i)
+    {
+        ID3D11Resource *res = nullptr;
+        if (p->Get(kDenoiserKeys[i], &res) == NGX_SUCCESS && res != nullptr)
+            return kDenoiserKeys[i];
+    }
+    return nullptr;
+}
+
+static volatile LONG g_eval_count   = 0;
+static volatile LONG g_create_count = 0;
+
+// EvaluateFeature and EvaluateFeature_C are distinct exports at distinct
+// addresses. BG3 drives DLSS through the _C variant, so hooking only the C++
+// one catches CreateFeature and nothing else. Both are hooked here.
+static NVSDK_NGX_Result ForwardEvaluate(Hook &h, const char *tag, ID3D11DeviceContext *ctx,
+                                        const NVSDK_NGX_Handle *handle,
+                                        const NVSDK_NGX_Parameter *p, void *cb)
+{
+    // A nested call means the layer above already handled this frame and is now
+    // calling down through NGX's own plumbing. Forward it and touch nothing.
+    if (g_nest > 0)
+    {
+        EnterCriticalSection(&g_hook_cs);
+        HookRemove(h);
+        NVSDK_NGX_Result inner = reinterpret_cast<PFN_Evaluate>(h.target)(ctx, handle, p, cb);
+        HookRestore(h);
+        LeaveCriticalSection(&g_hook_cs);
+        return inner;
+    }
+    NestGuard nest;
+
+    // Just Cause 3 recorded an evaluate arriving with handle=0x7 and params=0x1
+    // fourteen milliseconds after a placeholder module was hooked: not pointers,
+    // but whatever happened to be in the registers when a confused detour was
+    // entered. 1.0.11 no longer hooks such modules, but reading a parameter
+    // block through a small integer is the kind of thing that should never
+    // depend on that. The bottom 64 KB of the address space can never be mapped.
+    if (reinterpret_cast<uintptr_t>(p) < 0x10000 ||
+        reinterpret_cast<uintptr_t>(handle) < 0x10000 ||
+        reinterpret_cast<uintptr_t>(ctx) < 0x10000)
+    {
+        static LONG said = 0;
+        if (InterlockedCompareExchange(&said, 1, 0) == 0)
+            Log("[bridge] an evaluate arrived with handle=%p params=%p ctx=%p -- none of "
+                "those can be real. Forwarding it untouched and ignoring it.",
+                static_cast<const void *>(handle), static_cast<const void *>(p),
+                static_cast<void *>(ctx));
+
+        EnterCriticalSection(&g_hook_cs);
+        HookRemove(h);
+        NVSDK_NGX_Result bogus = reinterpret_cast<PFN_Evaluate>(h.target)(ctx, handle, p, cb);
+        HookRestore(h);
+        LeaveCriticalSection(&g_hook_cs);
+        return bogus;
+    }
+
+    if (IsOtherFeature(handle))
+    {
+        EnterCriticalSection(&g_hook_cs);
+        HookRemove(h);
+        NVSDK_NGX_Result other = reinterpret_cast<PFN_Evaluate>(h.target)(ctx, handle, p, cb);
+        HookRestore(h);
+        LeaveCriticalSection(&g_hook_cs);
+        return other;
+    }
+
+    const LONG n = InterlockedIncrement(&g_eval_count);
+    if (n == 1) RetractIdleNote();
+
+    // One-way and unconditional: the game's own DLSS wins from any state, at any
+    // time, and nothing ever puts this back. The asymmetry is the whole reason.
+    // "This game has DLSS" is provable only positively and only at a moment
+    // nothing here can bound -- Escape from Tarkov called DLSS twenty-three
+    // seconds in, and a title whose first call comes from a menu can take far
+    // longer -- while "this game has no DLSS" is not provable at all. So a
+    // substitute may hold the field only until the real contract arrives, and
+    // then it must lose it, whatever it was in the middle of.
+    // The old value is kept because it says whether anything has to be undone.
+    // A substitute that was mid-frame when this arrived has already left a
+    // feature standing in g_bridge, and it cannot clear that itself until its
+    // own next frame -- which is one presented frame too late if the game's
+    // buffers happen to match the shape it built for.
+    const LONG prev_source = InterlockedExchange(&g_source, SRC_MIRROR);
+
+    // The loader notification is allowed to give up rather than block, so a
+    // module can be missed. This is the same scan from the render thread, where
+    // no loader lock is held and giving up costs nothing.
+    // A scan deferred out of the loader-lock callback is serviced here, where
+    // nothing is held.
+    if (g_scan_pending && !g_ngx_init_in_flight)
+    { g_scan_pending = false; TryInstallHooks(); }
+    if ((n % 600) == 0) TryInstallHooks();
+    if (n <= 5 || (n % 1800) == 0)
+    {
+        Log("  (entry point: %s)", tag);
+        DumpEvaluate(ctx, handle, p, n);
+    }
+
+    // The game's DLSS writes an Output that the bridge then overwrites, so when
+    // the bridge is delivering, running it is pure waste. Suppressed only while
+    // BridgeWillDeliver() holds; the moment anything goes wrong the call is
+    // forwarded again and the game renders on its own.
+    // Ray Reconstruction rather than super resolution: forward it and touch
+    // nothing. Counted and dumped above first, so a title that only ever
+    // denoises still reports evaluates instead of tripping the idle note.
+    if (const char *dkey = DenoiserKeyPresent(p))
+    {
+        static LONG said_rr = 0;
+        if (InterlockedCompareExchange(&said_rr, 1, 0) == 0)
+            Log("[bridge] this evaluate sets \"%s\", which only the denoiser sets, so it "
+                "is Ray Reconstruction and not super resolution. Its contract is not the "
+                "one this bridge mirrors, and upscaling a still-noisy input over an "
+                "output the game already denoised would look like denoising switched "
+                "off. Forwarded untouched. The feature was created before the hooks went "
+                "in, or its handle would already be recorded.", dkey);
+
+        EnterCriticalSection(&g_hook_cs);
+        HookRemove(h);
+        NVSDK_NGX_Result denoise = reinterpret_cast<PFN_Evaluate>(h.target)(ctx, handle, p, cb);
+        HookRestore(h);
+        LeaveCriticalSection(&g_hook_cs);
+        return denoise;
+    }
+
+    Breadcrumb("forwarding the game's DLSS evaluate");
+    const bool suppress = BridgeWillDeliver();
+
+    NVSDK_NGX_Result r = NGX_SUCCESS;
+    if (!suppress)
+    {
+        EnterCriticalSection(&g_hook_cs);
+        HookRemove(h);
+        r = reinterpret_cast<PFN_Evaluate>(h.target)(ctx, handle, p, cb);
+        HookRestore(h);
+        LeaveCriticalSection(&g_hook_cs);
+    }
+
+    if (n <= 5)
+        Log("--- EvaluateFeature #%ld returned %d%s ---", n, r,
+            suppress ? " (game's own DLSS suppressed)" : "");
+
+    // Worth saying in words. If the game's own DLSS is already failing, the
+    // contract was broken before this add-on touched it, and chasing the bridge
+    // is chasing the wrong thing.
+    if (!suppress && r != NGX_SUCCESS && n <= 5)
+        Log("  the game's own DLSS call failed (0x%08X), before the bridge changed "
+            "anything. Whatever is wrong is wrong upstream of it.", r);
+
+    // The bridge runs after the game's own evaluate has been forwarded, so the
+    // game's Color holds this frame's input and its Output can be replaced.
+    // stage=0 is documented as fully inert and has to mean it: opening the D3D12
+    // session creates a device and starts an NGX session, and on some drivers
+    // that is itself the thing that crashes. An off switch that still does the
+    // dangerous part is not an off switch.
+    // The session open and the frame are one unit under g_bridge_cs, not two:
+    // a second source that took the section between them would find
+    // session_ready true and every texture still null. Uncontended whenever
+    // this is the only source, which the arming latch makes the usual case.
+    EnterCriticalSection(&g_bridge_cs);
+    // Inside the section, so it cannot land while a substitute is between its
+    // own copies and its copy back. One-shot by construction: the exchange above
+    // has already made g_source SRC_MIRROR, so the next evaluate reads
+    // SRC_MIRROR here and this is skipped. In a session with one source
+    // prev_source is never SRC_SYNTH and this is a compare against a local.
+    if (prev_source == SRC_SYNTH)
+    {
+        g_bridge.frame_ready = false;
+        g_bridge.need_reset  = true;
+    }
+    if (g_cfg.stage >= 1 && InterlockedCompareExchange(&g_probe_done, 1, 0) == 0)
+    {
+        ID3D11Device *dev = nullptr;
+        ctx->GetDevice(&dev);
+        if (dev != nullptr) { BridgeInitSession(dev, ctx); dev->Release(); }
+    }
+    BridgeFrame(ctx, p);
+    LeaveCriticalSection(&g_bridge_cs);
+
+    return r;
+}
+
+static NVSDK_NGX_Result ForwardCreate(Hook &h, ID3D11DeviceContext *ctx, int feature_id,
+                                      NVSDK_NGX_Parameter *p, NVSDK_NGX_Handle **out)
+{
+    if (g_nest > 0)
+    {
+        EnterCriticalSection(&g_hook_cs);
+        HookRemove(h);
+        NVSDK_NGX_Result inner =
+            reinterpret_cast<PFN_Create>(h.target)(ctx, feature_id, p, out);
+        HookRestore(h);
+        LeaveCriticalSection(&g_hook_cs);
+        return inner;
+    }
+    NestGuard nest;
+
+    // Same guard as the evaluate path, which had it and this did not. A detour
+    // entered from something that is not a call to it arrives with whatever was
+    // in the registers, and the bottom 64 KB of the address space is never
+    // mapped, so an argument below it cannot be real.
+    if (reinterpret_cast<uintptr_t>(p) < 0x10000 ||
+        reinterpret_cast<uintptr_t>(ctx) < 0x10000)
+    {
+        static LONG said = 0;
+        if (InterlockedCompareExchange(&said, 1, 0) == 0)
+            Log("[bridge] a create arrived with params=%p ctx=%p -- neither can be real. "
+                "Forwarding it untouched and ignoring it.",
+                static_cast<void *>(p), static_cast<void *>(ctx));
+
+        EnterCriticalSection(&g_hook_cs);
+        HookRemove(h);
+        NVSDK_NGX_Result bogus =
+            reinterpret_cast<PFN_Create>(h.target)(ctx, feature_id, p, out);
+        HookRestore(h);
+        LeaveCriticalSection(&g_hook_cs);
+        return bogus;
+    }
+
+    Breadcrumb("forwarding the game's DLSS create");
+    const LONG n = InterlockedIncrement(&g_create_count);
+    if (n == 1) RetractIdleNote();
+    Log("=== CreateFeature #%ld  feature_id=%d  thread %lu ===", n, feature_id,
+        GetCurrentThreadId());
+    {
+        ID3D11Device *d = nullptr;
+        if (ctx != nullptr) ctx->GetDevice(&d);
+        if (d != nullptr) { LogAdapterOnce(d); d->Release(); }
+    }
+    DumpContext(ctx);
+    if (p != nullptr)
+    {
+        Log("  creation parameters:");
+        DumpUInt(p, "Width");
+        DumpUInt(p, "Height");
+        DumpUInt(p, "OutWidth");
+        DumpUInt(p, "OutHeight");
+        DumpInt(p, "DLSS.Feature.Create.Flags");
+        DumpInt(p, "PerfQualityValue");
+        DumpInt(p, "RTXValue");
+        DumpInt(p, "DLSS.Enable.Output.Subrects");
+    }
+
+    EnterCriticalSection(&g_hook_cs);
+    HookRemove(h);
+    NVSDK_NGX_Result r = reinterpret_cast<PFN_Create>(h.target)(ctx, feature_id, p, out);
+    HookRestore(h);
+    LeaveCriticalSection(&g_hook_cs);
+
+    Log("=== CreateFeature #%ld returned %d, handle=%p ===", n, r,
+        (out != nullptr && *out != nullptr) ? static_cast<void *>(*out) : nullptr);
+
+    // 1 is DLSS super resolution, the only feature whose contract this bridge
+    // knows how to mirror.
+    // Nothing ever removed entries, and NGX recycles freed handle addresses. A
+    // super-resolution feature created at an address this table still holds
+    // would take the "not super resolution" branch on every evaluate for the
+    // rest of the session -- the add-on silently doing nothing while the game
+    // renders on its own DLSS. A successful super-resolution create at an
+    // address is exactly the event that invalidates an older entry for it.
+    if (feature_id == 1 && r == NGX_SUCCESS && out != nullptr && *out != nullptr)
+        for (LONG i = 0; i < g_other_feature_count; ++i)
+            if (g_other_feature[i] == *out)
+            {
+                g_other_feature[i] = g_other_feature[--g_other_feature_count];
+                Log("  handle %p was recorded as another feature and has been reused "
+                    "for super resolution; the old entry is dropped.", *out);
+                break;
+            }
+
+    if (feature_id != 1 && r == NGX_SUCCESS && out != nullptr && *out != nullptr &&
+        g_other_feature_count < static_cast<LONG>(_countof(g_other_feature)))
+    {
+        g_other_feature[g_other_feature_count++] = *out;
+        Log("  feature %d is not super resolution; evaluates on this handle will be "
+            "forwarded and otherwise ignored.", feature_id);
+    }
+    return r;
+}
+
+// Defined in vkmirror.inc, which is included after synth.inc -- it needs the
+// private D3D12 session and the Vulkan transport, both of which live there --
+// while the detour table below has to exist before the module scan. void * for
+// VkCommandBuffer and VkDevice: both are dispatchable, both pointer-sized, and
+// nothing here dereferences either.
+static NVSDK_NGX_Result ForwardVkEvaluate(Hook &h, const char *tag, void *cmd,
+                                          const NVSDK_NGX_Handle *handle,
+                                          const NVSDK_NGX_Parameter *p, void *cb);
+static NVSDK_NGX_Result ForwardVkCreate(Hook &h, void *cmd, int feature_id,
+                                        NVSDK_NGX_Parameter *p, NVSDK_NGX_Handle **out);
+static NVSDK_NGX_Result ForwardVkCreate1(Hook &h, void *dev, void *cmd, int feature_id,
+                                         NVSDK_NGX_Parameter *p, NVSDK_NGX_Handle **out);
+
+// One detour per layer, because a detour has to know which layer's saved bytes
+// to restore before forwarding, and the entry point itself carries no way to
+// tell. Eight sets of three is duplication a macro can carry; the alternative is
+// hand-written thunks in assembly.
+#define LAYER_DETOURS(i)                                                             \
+    static NVSDK_NGX_Result Detour_Evaluate_##i(                                     \
+        ID3D11DeviceContext *c, const NVSDK_NGX_Handle *h,                           \
+        const NVSDK_NGX_Parameter *p, void *cb)                                      \
+    { return ForwardEvaluate(g_layer[i].eval,                                        \
+                             "NVSDK_NGX_D3D11_EvaluateFeature", c, h, p, cb); }      \
+    static NVSDK_NGX_Result Detour_Evaluate_C_##i(                                   \
+        ID3D11DeviceContext *c, const NVSDK_NGX_Handle *h,                           \
+        const NVSDK_NGX_Parameter *p, void *cb)                                      \
+    { return ForwardEvaluate(g_layer[i].eval_c,                                      \
+                             "NVSDK_NGX_D3D11_EvaluateFeature_C", c, h, p, cb); }    \
+    static NVSDK_NGX_Result Detour_Create_##i(                                       \
+        ID3D11DeviceContext *c, int f, NVSDK_NGX_Parameter *p, NVSDK_NGX_Handle **o) \
+    { return ForwardCreate(g_layer[i].create, c, f, p, o); }                         \
+    static NVSDK_NGX_Result Detour_VkEvaluate_##i(                                   \
+        void *c, const NVSDK_NGX_Handle *h,                                          \
+        const NVSDK_NGX_Parameter *p, void *cb)                                      \
+    { return ForwardVkEvaluate(g_layer[i].vk_eval,                                   \
+                               "NVSDK_NGX_VULKAN_EvaluateFeature", c, h, p, cb); }   \
+    static NVSDK_NGX_Result Detour_VkEvaluate_C_##i(                                 \
+        void *c, const NVSDK_NGX_Handle *h,                                          \
+        const NVSDK_NGX_Parameter *p, void *cb)                                      \
+    { return ForwardVkEvaluate(g_layer[i].vk_eval_c,                                 \
+                               "NVSDK_NGX_VULKAN_EvaluateFeature_C", c, h, p, cb); } \
+    static NVSDK_NGX_Result Detour_VkCreate_##i(                                     \
+        void *c, int f, NVSDK_NGX_Parameter *p, NVSDK_NGX_Handle **o)                \
+    { return ForwardVkCreate(g_layer[i].vk_create, c, f, p, o); }                    \
+    static NVSDK_NGX_Result Detour_VkCreate1_##i(                                    \
+        void *d, void *c, int f, NVSDK_NGX_Parameter *p, NVSDK_NGX_Handle **o)       \
+    { return ForwardVkCreate1(g_layer[i].vk_create1, d, c, f, p, o); }
+
+LAYER_DETOURS(0) LAYER_DETOURS(1) LAYER_DETOURS(2)  LAYER_DETOURS(3)
+LAYER_DETOURS(4) LAYER_DETOURS(5) LAYER_DETOURS(6)  LAYER_DETOURS(7)
+LAYER_DETOURS(8) LAYER_DETOURS(9) LAYER_DETOURS(10) LAYER_DETOURS(11)
+
+struct DetourSet
+{
+    PFN_Evaluate eval;
+    PFN_Evaluate eval_c;
+    PFN_Create   create;
+    // void *, because the Vulkan detours' own prototypes are not the D3D11 ones
+    // and HookInstall takes a void * anyway.
+    void        *vk_eval;
+    void        *vk_eval_c;
+    void        *vk_create;
+    void        *vk_create1;
+};
+
+#define LAYER_ENTRY(i) { &Detour_Evaluate_##i, &Detour_Evaluate_C_##i, &Detour_Create_##i, \
+                         reinterpret_cast<void *>(&Detour_VkEvaluate_##i),                 \
+                         reinterpret_cast<void *>(&Detour_VkEvaluate_C_##i),               \
+                         reinterpret_cast<void *>(&Detour_VkCreate_##i),                   \
+                         reinterpret_cast<void *>(&Detour_VkCreate1_##i) }
+static const DetourSet kDetour[kMaxLayers] = {
+    LAYER_ENTRY(0), LAYER_ENTRY(1), LAYER_ENTRY(2),  LAYER_ENTRY(3),
+    LAYER_ENTRY(4), LAYER_ENTRY(5), LAYER_ENTRY(6),  LAYER_ENTRY(7),
+    LAYER_ENTRY(8), LAYER_ENTRY(9), LAYER_ENTRY(10), LAYER_ENTRY(11),
+};
+
+// ---------------------------------------------------------------------------
+// Module discovery
+// ---------------------------------------------------------------------------
+
+typedef BOOL (WINAPI *PFN_EnumProcessModules)(HANDLE, HMODULE *, DWORD, LPDWORD);
+
+// The NGX entry points may live in the driver's loader DLL or, when a game
+// links the static NGX library, in the game executable itself -- which is where
+// BG3 keeps them. Rather than guess, walk every loaded module and take whichever
+// one exports the symbol.
+// Hooks every module that exports the NGX D3D11 API and is not already hooked,
+// and returns how many were added this pass. Modules appear at different times
+// -- a game's own exports are there from the start, the feature snippet only
+// once DLSS initialises -- so this runs again on every DLL load.
+//
+// Earlier builds picked one module and tried to reason about which layer the
+// caller would enter. That reasoning was wrong for Trails (hooked too low) and
+// wrong for Skyrim (hooked too high). The layers are indistinguishable from the
+// outside, so all of them are hooked and g_nest decides at call time.
+// An entry point whose first fourteen bytes are one filler byte repeated has no
+// code there: 0x90 is nop and 0xCC is int3, and no real function begins with
+// fourteen of either. The driver's nvngx.dll -- the redirector, not the loader
+// _nvngx.dll -- exports two NGX names into such sleds, at addresses that are not
+// even function-aligned. Writing a fourteen-byte jump into padding corrupts
+// whatever the padding belongs to.
+static bool IsFillerStub(const void *fn)
+{
+    if (fn == nullptr) return false;
+    const BYTE *p = static_cast<const BYTE *>(fn);
+    if (p[0] != 0x90 && p[0] != 0xCC) return false;
+    for (int i = 1; i < 14; ++i)
+        if (p[i] != p[0]) return false;
+    return true;
+}
+
+
+static int HookNewNgxModules()
+{
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (k32 == nullptr) return 0;
+    auto enum_modules =
+        reinterpret_cast<PFN_EnumProcessModules>(GetProcAddress(k32, "K32EnumProcessModules"));
+    if (enum_modules == nullptr) return 0;
+
+    HMODULE mods[1024];
+    DWORD   needed = 0;
+    if (!enum_modules(GetCurrentProcess(), mods, sizeof(mods), &needed))
+        return 0;
+
+    int added = 0;
+    const DWORD count = needed / sizeof(HMODULE);
+    for (DWORD i = 0; i < count; ++i)
+    {
+        if (g_layer_count >= kMaxLayers)
+        {
+            static bool said = false;
+            if (!said) { said = true; Log("  layer table full at %d; later modules "
+                                          "exporting NGX are NOT hooked.", kMaxLayers); }
+            break;
+        }
+
+        void *eval   = reinterpret_cast<void *>(GetProcAddress(mods[i], "NVSDK_NGX_D3D11_EvaluateFeature"));
+        void *eval_c = reinterpret_cast<void *>(GetProcAddress(mods[i], "NVSDK_NGX_D3D11_EvaluateFeature_C"));
+        void *create = reinterpret_cast<void *>(GetProcAddress(mods[i], "NVSDK_NGX_D3D11_CreateFeature"));
+
+        // The Vulkan API, only when the mirror is switched on. There is no
+        // NVSDK_NGX_VULKAN_EvaluateFeature_C in any driver -- there is no _C
+        // export for any API, because _C lives in the SDK's static client
+        // library -- but a game that links NGX statically can re-export one, so
+        // it is looked for per module and simply expected to be absent.
+        void *vk_eval    = nullptr;
+        void *vk_eval_c  = nullptr;
+        void *vk_create  = nullptr;
+        void *vk_create1 = nullptr;
+        if (g_vk_mirror != 0)
+        {
+            vk_eval    = reinterpret_cast<void *>(GetProcAddress(mods[i], "NVSDK_NGX_VULKAN_EvaluateFeature"));
+            vk_eval_c  = reinterpret_cast<void *>(GetProcAddress(mods[i], "NVSDK_NGX_VULKAN_EvaluateFeature_C"));
+            vk_create  = reinterpret_cast<void *>(GetProcAddress(mods[i], "NVSDK_NGX_VULKAN_CreateFeature"));
+            vk_create1 = reinterpret_cast<void *>(GetProcAddress(mods[i], "NVSDK_NGX_VULKAN_CreateFeature1"));
+        }
+
+        const bool has_d11 = create != nullptr && (eval != nullptr || eval_c != nullptr);
+        const bool has_vk  = (vk_create != nullptr || vk_create1 != nullptr) &&
+                             (vk_eval != nullptr || vk_eval_c != nullptr);
+        if (!has_d11 && !has_vk) continue;
+
+        // Mandatory on Vulkan rather than optional: in this driver build EVERY
+        // NGX export of nvngx.dll -- the redirector, not the loader -- is a 0x90
+        // sled at an address that is not even function-aligned, the Vulkan names
+        // included. The peer project has no such guard and patches fourteen
+        // bytes of that padding.
+        const bool filler = IsFillerStub(create) || IsFillerStub(eval) || IsFillerStub(eval_c) ||
+                            IsFillerStub(vk_create) || IsFillerStub(vk_create1) ||
+                            IsFillerStub(vk_eval) || IsFillerStub(vk_eval_c);
+
+        bool known = AlreadyRejected(mods[i]);
+        for (LONG k = 0; k < g_layer_count && !known; ++k)
+            known = (g_layer[k].mod == mods[i]);
+        if (known) continue;
+
+        wchar_t path[MAX_PATH] = {};
+        GetModuleFileNameW(mods[i], path, MAX_PATH);
+        const wchar_t *leaf = wcsrchr(path, L'\\');
+        leaf = leaf ? leaf + 1 : path;
+
+        // A game that links the NGX client statically exports these from its own
+        // executable, and hooking them writes into the game's code section. The
+        // Elder Scrolls Online does, and it is the only reported title that dies
+        // with no exception, no shutdown marker and a log that simply stops --
+        // which is what a process terminated by an integrity check looks like.
+        // Hold it back: the driver's loader and the feature snippet are hooked as
+        // their own layers and should carry the same calls. If nothing has called
+        // DLSS a minute later, ReportIdle un-rejects this and comes back.
+        if (mods[i] == GetModuleHandleW(nullptr) && !g_force_exe && g_cfg.skip_exe != 0)
+        {
+            Log("  holding off on %ls: it is the host executable rather than a "
+                "library, so its NGX entry points sit in the game's own code "
+                "section. The driver's loader and the feature snippet are hooked "
+                "as their own layers and should carry the same calls. If nothing "
+                "calls DLSS within a minute, this one is hooked after all rather "
+                "than leaving the add-on doing nothing.", leaf);
+            if (g_cfg.skip_exe == 1) g_deferred_exe = mods[i];
+            RememberRejected(mods[i]);
+            continue;
+        }
+
+        // The downloaded models under ProgramData are DLLs that export the full
+        // API too, but nothing ever calls them as an entry point. They would eat
+        // layer slots the real callers need.
+        const wchar_t *ext = wcsrchr(leaf, L'.');
+        if ((ext != nullptr && _wcsicmp(ext, L".bin") == 0) ||
+            wcsstr(path, L"\\NGX\\models\\") != nullptr)
+        { RememberRejected(mods[i]); continue; }
+
+        // Two of these names arriving at one address means the module is not a
+        // real implementation: the driver's nvngx_dlssg.dll points both
+        // CreateFeature and EvaluateFeature at a six-byte "mov eax,1 ; ret"
+        // placeholder. Patching one address twice saves the first patch as the
+        // second's original bytes, so the function is redirected for good and
+        // the two detours receive each other's arguments -- which is what makes
+        // NGX fault while it is loading its own snippets.
+        //
+        // Skipping the module is right on both counts: the double patch cannot
+        // happen, and a stub that answers 1 to everything was never going to
+        // carry a DLSS call worth intercepting.
+        if (filler)
+        {
+            Log("  skipping %ls: its NGX entry points are filler bytes, not code.", leaf);
+            RememberRejected(mods[i]);
+            continue;
+        }
+
+        if ((eval != nullptr && eval == create) ||
+            (eval_c != nullptr && eval_c == create) ||
+            (eval != nullptr && eval == eval_c))
+        {
+            Log("  skipping %ls: it exports more than one NGX entry point at %p, so "
+                "it is a placeholder rather than an implementation.", leaf,
+                eval != nullptr ? eval : eval_c);
+            RememberRejected(mods[i]);
+            continue;
+        }
+
+        // Slots used to be handed out forward only, so every unload and reload
+        // of an NGX module burned one permanently and a long session could run
+        // out of a table it was no longer using. ForgetUnloadedLayer nulls mod,
+        // which is what makes a slot free: HookInstall overwrites a slot whole
+        // and LAYER_DETOURS binds by index, so reuse is safe.
+        LONG slot = g_layer_count;
+        for (LONG k = 0; k < g_layer_count; ++k)
+            if (g_layer[k].mod == nullptr) { slot = k; break; }
+
+        Layer &L = g_layer[slot];
+        L.mod = mods[i];
+
+        Log("NGX layer %ld: %ls (base=%p)", slot, path, static_cast<void *>(mods[i]));
+        {
+            char ver[64];
+            if (FileVersionString(path, ver, sizeof(ver)))
+            {
+                Log("  version %s", ver);
+                NoteSnippetVersion(leaf, ver);
+            }
+        }
+        Log("  NVSDK_NGX_D3D11_CreateFeature     = %p", create);
+        Log("  NVSDK_NGX_D3D11_EvaluateFeature   = %p", eval);
+        Log("  NVSDK_NGX_D3D11_EvaluateFeature_C = %p", eval_c);
+        if (create != nullptr) LogPrologue("CreateFeature", static_cast<const BYTE *>(create));
+        if (eval   != nullptr) LogPrologue("EvaluateFeature", static_cast<const BYTE *>(eval));
+        if (eval_c != nullptr) LogPrologue("EvaluateFeature_C", static_cast<const BYTE *>(eval_c));
+
+        EnterCriticalSection(&g_hook_cs);
+        const bool ok_create = create != nullptr &&
+            HookInstall(L.create, create, reinterpret_cast<void *>(kDetour[slot].create));
+        const bool ok_eval = eval != nullptr &&
+            HookInstall(L.eval, eval, reinterpret_cast<void *>(kDetour[slot].eval));
+        const bool ok_eval_c = eval_c != nullptr &&
+            HookInstall(L.eval_c, eval_c, reinterpret_cast<void *>(kDetour[slot].eval_c));
+        LeaveCriticalSection(&g_hook_cs);
+
+        // "absent" rather than "FAILED" for a null CreateFeature, which used to be
+        // impossible -- the accept test above required it -- and is not any more:
+        // a module can now be accepted for its Vulkan exports alone.
+        Log("  hooked: CreateFeature=%s EvaluateFeature=%s EvaluateFeature_C=%s",
+            create != nullptr ? (ok_create ? "yes" : "FAILED") : "absent",
+            eval   != nullptr ? (ok_eval   ? "yes" : "FAILED") : "absent",
+            eval_c != nullptr ? (ok_eval_c ? "yes" : "FAILED") : "absent");
+
+        // Said and done only where there is something to say, so a session with
+        // vk_mirror off -- which is every D3D11 session -- logs exactly what it
+        // logged before this existed.
+        if (has_vk)
+        {
+            Log("  NVSDK_NGX_VULKAN_CreateFeature     = %p", vk_create);
+            Log("  NVSDK_NGX_VULKAN_CreateFeature1    = %p", vk_create1);
+            Log("  NVSDK_NGX_VULKAN_EvaluateFeature   = %p", vk_eval);
+            Log("  NVSDK_NGX_VULKAN_EvaluateFeature_C = %p", vk_eval_c);
+            if (vk_create  != nullptr) LogPrologue("VK CreateFeature", static_cast<const BYTE *>(vk_create));
+            if (vk_create1 != nullptr) LogPrologue("VK CreateFeature1", static_cast<const BYTE *>(vk_create1));
+            if (vk_eval    != nullptr) LogPrologue("VK EvaluateFeature", static_cast<const BYTE *>(vk_eval));
+            if (vk_eval_c  != nullptr) LogPrologue("VK EvaluateFeature_C", static_cast<const BYTE *>(vk_eval_c));
+
+            EnterCriticalSection(&g_hook_cs);
+            const bool okv_create = vk_create != nullptr &&
+                HookInstall(L.vk_create, vk_create, kDetour[slot].vk_create);
+            const bool okv_create1 = vk_create1 != nullptr &&
+                HookInstall(L.vk_create1, vk_create1, kDetour[slot].vk_create1);
+            const bool okv_eval = vk_eval != nullptr &&
+                HookInstall(L.vk_eval, vk_eval, kDetour[slot].vk_eval);
+            const bool okv_eval_c = vk_eval_c != nullptr &&
+                HookInstall(L.vk_eval_c, vk_eval_c, kDetour[slot].vk_eval_c);
+            LeaveCriticalSection(&g_hook_cs);
+
+            Log("  hooked: VULKAN CreateFeature=%s CreateFeature1=%s EvaluateFeature=%s "
+                "EvaluateFeature_C=%s",
+                vk_create  != nullptr ? (okv_create  ? "yes" : "FAILED") : "absent",
+                vk_create1 != nullptr ? (okv_create1 ? "yes" : "FAILED") : "absent",
+                vk_eval    != nullptr ? (okv_eval    ? "yes" : "FAILED") : "absent",
+                vk_eval_c  != nullptr ? (okv_eval_c  ? "yes" : "FAILED") : "absent");
+        }
+
+        if (slot == g_layer_count) InterlockedIncrement(&g_layer_count);
+        ++added;
+    }
+    return added;
+}
+
+static void LogPrologue(const char *label, const BYTE *p)
+{
+    char hex[64];
+    int  n = 0;
+    for (int i = 0; i < 14; ++i)
+        n += _snprintf_s(hex + n, sizeof(hex) - n, _TRUNCATE, "%02X ", p[i]);
+
+    // A jump where the prologue should be means something else hooked this
+    // first. Chaining onto it can work, but when it does not this is the line
+    // that explains why, so it is worth saying out loud.
+    const bool detoured = (p[0] == 0xE9) || (p[0] == 0xFF && p[1] == 0x25) ||
+                          (p[0] == 0x48 && p[1] == 0xB8) || (p[0] == 0xEB);
+    Log("  %-16s prologue: %s%s", label, hex,
+        detoured ? " <== already hooked by something else" : "");
+}
+
+// A log that only describes this add-on cannot diagnose a setup problem. These
+// two record what the machine and the folder actually look like, because the
+// most common failure is not a bug here but a missing file next to it.
+typedef LONG (WINAPI *PFN_RtlGetVersion)(OSVERSIONINFOEXW *);
+
+static void LogEnvironment()
+{
+    wchar_t exe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    Log("  host: %ls", exe);
+
+    // Whose D3D11 this is. A wrapper in the game folder -- ENB, a proxy -- sits
+    // underneath everything else here, and is worth naming in any title rather
+    // than guessed at from a filename check.
+    {
+        wchar_t d3d[MAX_PATH] = {};
+        if (GetModuleFileNameW(GetModuleHandleW(L"d3d11.dll"), d3d, MAX_PATH) != 0)
+            Log("  d3d11.dll: %ls", d3d);
+    }
+
+    if (HMODULE nt = GetModuleHandleW(L"ntdll.dll"))
+    {
+        if (auto rtl = reinterpret_cast<PFN_RtlGetVersion>(GetProcAddress(nt, "RtlGetVersion")))
+        {
+            OSVERSIONINFOEXW vi = {};
+            vi.dwOSVersionInfoSize = sizeof(vi);
+            if (rtl(&vi) == 0)
+                // Windows 11 still reports major version 10; only the build
+                // separates them. Reports have to be comparable at a glance, and
+                // "10.0 build 19044" is not obviously a different operating
+                // system from "10.0 build 26200".
+                Log("  windows: %s, %lu.%lu build %lu",
+                    vi.dwBuildNumber >= 22000 ? "Windows 11" : "Windows 10",
+                    vi.dwMajorVersion, vi.dwMinorVersion, vi.dwBuildNumber);
+        }
+    }
+}
+
+// The pieces this bridge needs are supplied by other people and dropped in by
+// hand, so listing which of them are actually present turns "it does nothing"
+// into an answer.
+static void LogNeighbours()
+{
+    wchar_t dir[MAX_PATH] = {};
+    GetModuleFileNameW(g_self, dir, MAX_PATH);
+    if (wchar_t *s = wcsrchr(dir, L'\\')) *(s + 1) = L'\0';
+
+    // Only NVIDIA's own model files are named here. The DLSS 5 add-on's filename
+    // belongs to its author and is not this add-on's to require: the listing of
+    // every *.addon* below already shows what is present, and a red error in the
+    // overlay naming one particular file is wrong for anyone using another.
+    static const wchar_t *needed[] = {
+        L"nvngx_dlssnr.dll",       // the neural-rendering model
+        L"nvngx_dlss.dll",         // optional, a newer super-resolution model
+    };
+
+    // ReShade can be told to load add-ons from a directory that is not the game's
+    // own, and Phantasy Star Online 2 is the first report where they differ. The
+    // old text said "missing from the game folder" while the code had only looked
+    // beside the add-on, so a file plainly sitting next to the executable was
+    // announced as absent -- and the same log then loaded it from there.
+    wchar_t exe_dir[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe_dir, MAX_PATH);
+    if (wchar_t *sl = wcsrchr(exe_dir, (wchar_t)92)) *(sl + 1) = 0;
+    const bool split = _wcsicmp(exe_dir, dir) != 0;
+
+    Log("  files next to this add-on:");
+    if (split)
+        Log("    the add-on is not in the game's own folder, so both are checked:");
+    for (int i = 0; i < 2; ++i)
+    {
+        const wchar_t *n = needed[i];
+        wchar_t p[MAX_PATH];
+        wcscpy_s(p, dir);
+        wcscat_s(p, n);
+        const bool here = GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES;
+
+        bool at_exe = false;
+        if (!here && split)
+        {
+            wchar_t q[MAX_PATH];
+            wcscpy_s(q, exe_dir);
+            wcscat_s(q, n);
+            at_exe = GetFileAttributesW(q) != INVALID_FILE_ATTRIBUTES;
+        }
+
+        if (here)        LogFileVersion(dir, n, "present");
+        else if (at_exe) LogFileVersion(exe_dir, n, "present beside the game");
+        else             Log("    %-26ls MISSING from both", n);
+
+        // The model file is NVIDIA's, and its name is fixed by NVIDIA rather than
+        // by anyone's add-on, so its absence can be raised where it is seen.
+        if (!here && !at_exe && i == 0)
+            Warn("%ls is in neither the add-on's folder nor the game's. The DLSS 5 "
+                 "add-on loads its neural-rendering model from that file.", n);
+    }
+
+    // Everything else that could be taking part, so conflicts are visible.
+    wchar_t pattern[MAX_PATH];
+    wcscpy_s(pattern, dir);
+    wcscat_s(pattern, L"*.addon*");
+    WIN32_FIND_DATAW fd = {};
+    HANDLE h = FindFirstFileW(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        Log("  add-ons present:");
+        do
+        {
+            LogFileVersion(dir, fd.cFileName, "");
+
+            // Where each add-on is mapped, so a fault address can be turned into
+            // an offset by whoever owns that add-on. Prey 2017 faults inside
+            // Luma-Prey.addon during NGX initialisation and the address alone
+            // told its author nothing. Only loaded add-ons have a base; one that
+            // ReShade has not loaded yet simply has no line.
+            HMODULE m = GetModuleHandleW(fd.cFileName);
+            if (m != nullptr)
+                Log("        loaded at %p", static_cast<void *>(m));
+
+            // The same two facts kept for the status panel. Which of these is
+            // the DLSS 5 add-on is deliberately not decided here: its filename
+            // belongs to its author, so the panel shows the list and lets the
+            // reader recognise it, exactly as the log above does.
+            {
+                char entry[160];
+                _snprintf_s(entry, sizeof(entry), _TRUNCATE, "%ls -- %s", fd.cFileName,
+                            m != nullptr ? "loaded" : "present, not loaded");
+                PanelAppend(g_panel_addons, sizeof(g_panel_addons), entry);
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+
+    LogReShadeConfig(dir);
+}
+
+// When the D3D11 entry points are not found, the useful question is what IS
+// loaded. Reports that only say "not found" cannot be acted on; this turns the
+// next one into evidence.
+static void LogNgxCandidates()
+{
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    auto enum_modules =
+        reinterpret_cast<PFN_EnumProcessModules>(GetProcAddress(k32, "K32EnumProcessModules"));
+    if (enum_modules == nullptr) return;
+
+    HMODULE mods[1024];
+    DWORD   needed = 0;
+    if (!enum_modules(GetCurrentProcess(), mods, sizeof(mods), &needed)) return;
+
+    Log("  modules that expose any NGX or DLSS entry point:");
+    bool any = false;
+    for (DWORD i = 0; i < needed / sizeof(HMODULE); ++i)
+    {
+        const bool d3d11 = GetProcAddress(mods[i], "NVSDK_NGX_D3D11_CreateFeature") != nullptr;
+        const bool d3d12 = GetProcAddress(mods[i], "NVSDK_NGX_D3D12_CreateFeature") != nullptr;
+        const bool vk    = GetProcAddress(mods[i], "NVSDK_NGX_VULKAN_CreateFeature") != nullptr;
+
+        wchar_t path[MAX_PATH] = {};
+        GetModuleFileNameW(mods[i], path, MAX_PATH);
+
+        // Streamline sits above NGX, so a game using it looks different from
+        // one calling NGX directly. Worth naming even without NGX exports.
+        const wchar_t *leaf = wcsrchr(path, L'\\');
+        leaf = leaf ? leaf + 1 : path;
+        const bool interesting = (_wcsnicmp(leaf, L"sl.", 3) == 0) ||
+                                 (wcsstr(leaf, L"nvngx") != nullptr);
+
+        if (!d3d11 && !d3d12 && !vk && !interesting) continue;
+
+        // The Elder Scrolls Online exports the NGX entry points from eso64.exe
+        // itself: it links the NGX client statically rather than loading it.
+        // Hooking those means writing fourteen bytes into the game's own code
+        // section, and ESO is the only reported title that dies with no
+        // exception, no shutdown marker and a log that simply stops -- which is
+        // what a process terminated by an integrity check looks like.
+        //
+        // Skipping costs little. A statically linked NGX client still reaches
+        // the driver's _nvngx.dll and the feature snippet, and both are hooked
+        // as their own layers; ESO's log shows all three present. If a game ever
+        // exposes NGX nowhere else, the idle diagnosis below says so and the
+        // result is an add-on that does nothing rather than a dead game.
+        Log("    %ls  ->%s%s%s%s", path, d3d11 ? " D3D11" : "", d3d12 ? " D3D12" : "",
+            vk ? " VULKAN" : "",
+            (!d3d11 && !d3d12 && !vk) ? " (no NGX exports)" : "");
+        any = true;
+    }
+    if (!any)
+        Log("    none. NGX is not loaded in this process, so DLSS has not been "
+            "initialised -- check that DLSS is actually enabled in the game.");
+}
+// ---------------------------------------------------------------------------
+// Finding NGX
+//
+// NGX is loaded well after the process starts, so the entry points are not
+// there to hook at attach time. This used to poll on a background thread, which
+// was wrong: an add-on can be unloaded at any moment -- Skyrim loads and drops
+// them inside a 400 ms hardware-detection pass -- and a thread still executing
+// inside the module when it leaves memory kills the process.
+//
+// The loader will say when a library arrives instead. No thread, so no window
+// in which the module can vanish underneath one, and unregistering is ordered.
+// ---------------------------------------------------------------------------
+
+typedef void (CALLBACK *PFN_LdrDllNotification)(ULONG reason, const void *data, void *ctx);
+typedef LONG (NTAPI *PFN_LdrRegisterDllNotification)(ULONG, PFN_LdrDllNotification, void *, void **);
+typedef LONG (NTAPI *PFN_LdrUnregisterDllNotification)(void *);
+
+static void *g_ldr_cookie;
+static PFN_LdrUnregisterDllNotification g_ldr_unregister;
+static volatile LONG g_hooks_installed;
+static ULONGLONG     g_hook_time;
+static volatile LONG g_idle_reported;
+// The add-on shipped as dlss5-dx11-bridge.addon64 until 1.1.0, and renaming the
+// file does not delete the old one. ReShade loads every add-on it finds, so both
+// end up in the process, each writing 14-byte jumps over the same NGX entry points
+// and each recording whatever it found there as the original bytes.
+//
+// This WARNS and does not prevent, which is the honest thing it can do. Two
+// placements were tried on 2026-08-31 in Baldur's Gate 3 and neither works:
+//
+//   at attach   -- add-ons load in name order and "dlss5-bridge" sorts before
+//                  "dlss5-dx11-bridge", so the old copy is not in the process yet.
+//   at hook time -- assumed to be later, and is not: the driver's _nvngx.dll was
+//                  already loaded, so layer 0 was hooked 39 ms before the old
+//                  add-on attached at all.
+//
+// There is no point between those two where the answer is both known and still
+// actionable. Called from the frame path, where every add-on has certainly loaded,
+// it can at least name the problem. Both copies did hook in that test and nothing
+// crashed, so this is a warning about a hazard, not a report of a failure.
+static void WarnIfOldCopyLoaded()
+{
+    static LONG said = 0;
+    if (InterlockedCompareExchange(&said, 1, 0) != 0) return;
+
+    if (HMODULE other = GetModuleHandleA("dlss5-dx11-bridge.addon64"))
+        if (other != g_self)
+            Log("WARNING: dlss5-dx11-bridge.addon64 is loaded as well as this one. That "
+                "is this add-on under the name it had before 1.1.0, and both have hooked "
+                "the same NGX entry points over each other. Delete the old file from the "
+                "game folder, or disable it in ReShade's add-on list. Settings are safe "
+                "either way: the cfg is read under both names.");
+
+    // The other redundancy, and the one that ends this project: a DLSS add-on that
+    // reaches NGX by itself needs no bridge at all. Named rather than acted on,
+    // deliberately -- whether it covers Vulkan as well as D3D11 is not established
+    // here, and standing the bridge down on a guess would take Vulkan away from
+    // somebody who still wants it. The user is told, and decides.
+    if (GetModuleHandleA("renodx-dlss.addon64") != nullptr)
+        Log("NOTE: renodx-dlss.addon64 is loaded, and it reaches NGX on its own rather "
+            "than through a bridge. Where it serves the game, this add-on has nothing "
+            "to add and can be removed. It is kept loaded here because whether it "
+            "covers every API this bridge does has not been checked.");
+}
+
+// Safe to call repeatedly and from the loader callback: it does nothing once
+// the hooks are in, and everything it does before that is a name lookup.
+static void TryInstallHooks()
+{
+    // Not "once and done" any more. The game's own exports are present from the
+    // start, but the feature snippet underneath only shows up when DLSS
+    // initialises, so every load is another chance to find a layer.
+    if (g_layer_count >= kMaxLayers) return;
+
+    // This runs from the loader notification, holding the loader lock. The same
+    // critical section is held by a detour across the forwarded NGX call -- and
+    // NGX loads its snippets from inside those calls, which is how layers 3, 4
+    // and 5 appear mid-session in every log. Blocking here would then be: this
+    // thread holds the loader lock and waits for the section, while the thread
+    // holding the section waits for the loader lock inside NGX. Nothing crashes,
+    // nothing is logged, and every frame stops.
+    //
+    // So it never blocks. A module missed now is picked up on the next library
+    // load or the next frame; a deadlock is forever.
+    if (!TryEnterCriticalSection(&g_hook_cs)) return;
+    const int added = HookNewNgxModules();
+    LeaveCriticalSection(&g_hook_cs);
+    if (added == 0) return;
+
+    if (InterlockedCompareExchange(&g_hooks_installed, 1, 0) != 0) return;
+
+    g_hook_time = GetTickCount64();
+
+    // Streamline is a second way to reach DLSS, and it was thought to be out of
+    // reach: it does not call the game's own NGX exports. It does, however, link
+    // NVIDIA's NGX D3D11 client inside sl.common.dll and call
+    // NVSDK_NGX_D3D11_EvaluateFeature on the feature snippet -- a module hooked
+    // since every layer became a target, so the call does arrive here. Worth
+    // recording because the call then comes from Streamline rather than from the
+    // game, and the parameter block is Streamline's.
+    if (GetModuleHandleW(L"sl.interposer.dll") != nullptr)
+        Log("  sl.interposer.dll is loaded, so DLSS here is driven through Streamline. "
+            "It reaches NGX through the feature snippet, which is hooked, so the calls "
+            "below come from Streamline's own NGX client rather than from the game.");
+}
+
+// "DLSS is off, or the call goes somewhere else" leaves the reader to guess
+// which, and the two need completely different answers. NGX loads nvngx_dlss.dll
+// the moment DLSS actually starts, so its presence settles it: absent means DLSS
+// never started and the switch is off wherever it lives; present means DLSS did
+// start and is reaching NGX by a route these hooks do not sit on.
+//
+// The call counts separate a third case that looks the same from outside: a
+// feature created and then never evaluated is not the same failure as one that
+// was never created.
+static void SayWhyNothingCalled()
+{
+    Log("  CreateFeature calls: %ld, EvaluateFeature calls: %ld",
+        InterlockedCompareExchange(&g_create_count, 0, 0),
+        InterlockedCompareExchange(&g_eval_count, 0, 0));
+
+    const bool streamline = GetModuleHandleW(L"sl.interposer.dll") != nullptr;
+
+    if (GetModuleHandleW(L"nvngx_dlss.dll") == nullptr)
+    {
+        Log("  nvngx_dlss.dll is not loaded, so no DLSS model has been asked for yet.");
+        if (streamline)
+            Log("  sl.interposer.dll is, so an upscaler runtime is initialised and idle.");
+        // What is absent is a fact; why it is absent is not one this process can
+        // see. It used to say "it is switched off wherever it is configured",
+        // which is false for a game started without its script extender, where
+        // nothing is switched off and the plugin simply never loaded.
+        Log("  Something has to ask for upscaling before anything here can run: the");
+        Log("  game's own setting, a mod's setting, or the mod not having loaded.");
+    }
+    else if (InterlockedCompareExchange(&g_create_count, 0, 0) > 0)
+    {
+        Log("  A DLSS feature was created and then never evaluated. That is a");
+        Log("  different fault from DLSS not running: something started it and");
+        Log("  stopped before the first frame.");
+    }
+    else if (streamline)
+    {
+        Log("  Streamline and a DLSS model are both loaded, so the upscaler is running");
+        Log("  and nothing has asked it to upscale a frame.");
+        Log("  Where an upscaler replaces the engine's own temporal antialiasing -- which");
+        Log("  is how the Skyrim and Fallout mods work -- that is what a disabled TAA");
+        Log("  setting looks like from here. This add-on cannot read that setting; it can");
+        Log("  only say that the upscaler is idle.");
+    }
+    else
+    {
+        Log("  nvngx_dlss.dll is loaded, so NGX has initialised something. That is not");
+        Log("  the same as the game rendering: a menu, a lobby or a loading screen can");
+        Log("  sit here for minutes before the first DLSS call. If a level was already");
+        Log("  running, then DLSS is reaching NGX somewhere these hooks do not sit --");
+        Log("  a D3D12 path would do that. Streamline would not: it calls the same");
+        Log("  D3D11 entry points, on the snippet, and those are hooked.");
+    }
+}
+
+// The note above is written on a timer and can be wrong: Escape from Tarkov
+// produced it from the menu and then called DLSS twenty-three seconds later.
+// A log that corrects itself is worth more than one that states a conclusion
+// and leaves it standing.
+static void RetractIdleNote()
+{
+    if (InterlockedCompareExchange(&g_idle_reported, 0, 0) == 0) return;
+    static LONG done = 0;
+    if (InterlockedCompareExchange(&done, 1, 0) != 0) return;
+    Log("");
+    Log("Disregard the note above: DLSS has now called through these entry points.");
+    Log("  It had simply not started yet when that was written.");
+}
+
+// The "nothing ever called us" diagnosis used to be written only at unload, and
+// most games never run DLL detach -- so the one log that needed it said nothing.
+// Report it as soon as it is true instead. There is no timer thread to hang it
+// on by design, so it rides the loader notification: a game doing anything at
+// all keeps loading DLLs.
+static void ReportIdle()
+{
+    if (InterlockedCompareExchange(&g_hooks_installed, 0, 0) == 0 &&
+        g_deferred_exe == nullptr) return;
+    if (g_eval_count != 0) return;
+    // Idle means nothing at all is running, not merely that the game's own DLSS
+    // is not. A source that delivers frames without the game ever calling
+    // EvaluateFeature leaves g_eval_count at zero for the whole session, and the
+    // path below then hooks the host executable's own NGX exports -- which is
+    // what this file records as killing The Elder Scrolls Online. Asking a
+    // delivered-frame count rather than each source in turn keeps that correct
+    // for a source nobody has written yet.
+    if (g_frames_delivered != 0) return;
+    if (GetTickCount64() - g_hook_time < 60000) return;
+    if (InterlockedCompareExchange(&g_idle_reported, 1, 0) != 0) return;
+
+    Log("");
+    Log("60 seconds after hooking, nothing has called DLSS through these entry points.");
+
+    // The host executable was held back because patching a game's own code
+    // section is what an integrity check terminates a process for. A minute of
+    // silence says the other layers are not carrying the calls, and an add-on
+    // that does nothing is no better than one that takes the risk. Hook it.
+    if (g_deferred_exe != nullptr)
+    {
+        Log("  The host executable's own NGX entry points were held back. Nothing "
+            "has called DLSS through the driver's loader either, so they are being "
+            "hooked now. skip_exe=0 hooks them from the start; skip_exe=2 never "
+            "does, for a game that dies when they are patched.");
+        g_force_exe = true;
+        ForgetRejected(g_deferred_exe);
+        g_deferred_exe = nullptr;
+        TryInstallHooks();
+        if (g_create_count > 0 || g_eval_count > 0) return;
+    }
+    SayWhyNothingCalled();
+}
+
+// Both the loaded and unloaded notifications carry this shape.
+struct LdrDllNotificationData
+{
+    ULONG       Flags;
+    const void *FullDllName;
+    const void *BaseDllName;
+    void       *DllBase;
+    ULONG       SizeOfImage;
+};
+
+// A hooked module can be unloaded while this add-on still holds the address of
+// a patched function and the bytes it saved from it. Calling through that
+// address afterwards lands in memory that is gone -- an access violation whose
+// address belongs to no module, which is exactly what Assetto Corsa reported.
+// Writing the saved bytes back is no better. Drop the layer instead.
+static void NameHookedLayerAt(const void *base, wchar_t *out, size_t cch)
+{
+    for (LONG i = 0; i < g_layer_count; ++i)
+        if (g_layer[i].mod != nullptr && static_cast<const void *>(g_layer[i].mod) == base)
+            _snwprintf_s(out, cch, _TRUNCATE,
+                         L"NGX layer %ld, no longer a registered module", i);
+}
+
+static void ForgetUnloadedLayer(const void *base)
+{
+    if (base == nullptr) return;
+    // Also reached under the loader lock; see TryInstallHooks. Missing an unload
+    // costs a stale record, which the crash reporter can name. Blocking costs
+    // the process.
+    if (!TryEnterCriticalSection(&g_hook_cs)) return;
+    for (LONG i = 0; i < g_layer_count; ++i)
+    {
+        if (g_layer[i].mod == nullptr ||
+            static_cast<const void *>(g_layer[i].mod) != base) continue;
+        g_layer[i].eval.active = g_layer[i].eval_c.active = g_layer[i].create.active = false;
+        g_layer[i].mod = nullptr;
+        Log("NGX layer %ld has been unloaded; its hooks are dropped rather than "
+            "called into or written back to memory that is gone.", i);
+    }
+    LeaveCriticalSection(&g_hook_cs);
+}
+
+static void CALLBACK OnDllLoaded(ULONG reason, const void *data, void *)
+{
+    // 1 is LDR_DLL_NOTIFICATION_REASON_LOADED, 2 is UNLOADED. This runs under
+    // the loader lock, on the thread doing the load, and what follows is not the
+    // least it can do: it enumerates modules, reads version resources from disk,
+    // and writes fourteen bytes of jump into code.
+    //
+    // NVSDK_NGX_D3D12_Init_Ext loads nvngx_dlss.dll itself, so in Prey 2017 this
+    // fires inside NGX's own initialisation and patches the snippet NGX is
+    // setting up -- while Luma, which also watches for NGX modules in that game,
+    // is on the same stack. Defer the scan to a caller holding no lock.
+    //
+    // Unload bookkeeping stays here: it only nulls pointers, and missing one
+    // leaves a hook pointing at memory that is gone.
+    if (reason == 1)
+    {
+        if (g_ngx_init_in_flight)
+        {
+            // Said once. Its presence in a log is the proof that this guard ran;
+            // a silent fix is one nobody can tell apart from a missing one.
+            static bool said;
+            if (!said) { said = true; Log("a module loaded while NGX was initialising; "
+                                          "the hook scan is deferred until nothing holds "
+                                          "the loader lock."); }
+            g_scan_pending = true;
+            return;
+        }
+        TryInstallHooks();
+        ReportIdle();
+    }
+    else if (reason == 2 && data != nullptr)
+        ForgetUnloadedLayer(static_cast<const LdrDllNotificationData *>(data)->DllBase);
+}
+
+static void StartWatchingForNgx()
+{
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    auto reg = nt != nullptr ? reinterpret_cast<PFN_LdrRegisterDllNotification>(
+        GetProcAddress(nt, "LdrRegisterDllNotification")) : nullptr;
+    g_ldr_unregister = nt != nullptr ? reinterpret_cast<PFN_LdrUnregisterDllNotification>(
+        GetProcAddress(nt, "LdrUnregisterDllNotification")) : nullptr;
+
+    if (reg != nullptr) reg(0, &OnDllLoaded, nullptr, &g_ldr_cookie);
+    else Log("loader notifications unavailable; NGX will only be found if it is already loaded");
+
+    // It may already be there, in which case no notification is coming.
+    TryInstallHooks();
+}
+
+static void StopWatchingForNgx()
+{
+    if (g_ldr_cookie != nullptr && g_ldr_unregister != nullptr)
+    {
+        g_ldr_unregister(g_ldr_cookie);
+        g_ldr_cookie = nullptr;
+    }
+}
+
+// Said at unload, when the answer is finally known, rather than guessed at from
+// a timer partway through.
+static void ReportOutcome()
+{
+    if (InterlockedCompareExchange(&g_hooks_installed, 0, 0) == 0)
+    {
+        Log("");
+        Log("NGX D3D11 entry points never appeared while this add-on was loaded.");
+        Log("  Nothing in this process ever provided DLSS through the D3D11 NGX path.");
+        Log("  A game with no DLSS of its own needs a mod that injects it; a game that");
+        Log("  has it needs it switched on. Streamline reaches these functions and is");
+        Log("  not the explanation; a D3D12 renderer would not, but this is a D3D11 one.");
+        LogNgxCandidates();
+    }
+    else if (g_eval_count == 0 &&
+             InterlockedCompareExchange(&g_idle_reported, 1, 0) == 0)
+    {
+        Log("");
+        Log("The entry points were hooked but nothing ever called DLSS through them.");
+        SayWhyNothingCalled();
+    }
+}
+
+// After bridge.inc, because it reads the config the mirror parses and reuses the
+// mirror's pixel readback and its whole frame path. Down here rather than beside
+// that include because arming has to ask three things the mirror keeps at file
+// scope further down -- g_create_count, g_eval_count and g_hook_time -- and
+// hoisting three existing declarations into bridge.h to feed one new reader is a
+// larger change to the file the nine titles depend on than moving one include.
+// Still above RegisterWithReShade, which is what fills in the module handle and
+// the API version synth.inc needs.
+#include "synth.inc"
+// After synth.inc, which owns the private D3D12 session and the Vulkan
+// transport the mirror reuses whole.
+#include "vkmirror.inc"
+
+
+// ---------------------------------------------------------------------------
+// ReShade add-on registration
+//
+// Replicates what reshade.hpp's register_addon does, without the SDK: locate
+// the module exporting ReShadeRegisterAddon and call it. The API version is
+// negotiated downwards because ReShade rejects a version newer than its own.
+// ---------------------------------------------------------------------------
+
+typedef bool (*PFN_ReShadeRegisterAddon)(HMODULE, uint32_t);
+typedef void (*PFN_ReShadeUnregisterAddon)(HMODULE);
+
+static PFN_ReShadeUnregisterAddon g_unregister;
+
+static bool RegisterWithReShade(HMODULE self)
+{
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (k32 == nullptr) return false;
+    auto enum_modules =
+        reinterpret_cast<PFN_EnumProcessModules>(GetProcAddress(k32, "K32EnumProcessModules"));
+    if (enum_modules == nullptr) return false;
+
+    HMODULE mods[1024];
+    DWORD   needed = 0;
+    if (!enum_modules(GetCurrentProcess(), mods, sizeof(mods), &needed))
+        return false;
+
+    const DWORD count = needed / sizeof(HMODULE);
+    for (DWORD i = 0; i < count; ++i)
+    {
+        auto reg = reinterpret_cast<PFN_ReShadeRegisterAddon>(
+            GetProcAddress(mods[i], "ReShadeRegisterAddon"));
+        if (reg == nullptr) continue;
+
+        for (uint32_t version = 18; version >= 5; --version)
+        {
+            if (reg(self, version))
+            {
+                g_unregister = reinterpret_cast<PFN_ReShadeUnregisterAddon>(
+                    GetProcAddress(mods[i], "ReShadeUnregisterAddon"));
+                g_reshade_log = reinterpret_cast<PFN_ReShadeLogMessage>(
+                    GetProcAddress(mods[i], "ReShadeLogMessage"));
+                g_reshade_module = self;
+                // Which ReShade, and which version it settled on. The loop
+                // counts down past the point where effect_runtime's vtable is
+                // the one this add-on was compiled against, so the number it
+                // stopped at is a fact synth.inc has to check rather than a
+                // detail of the negotiation.
+                g_reshade_dll = mods[i];
+                g_reshade_api = version;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// A standalone NGX D3D12 probe, off unless dlss5-bridge.cfg says probe=1.
+//
+// The bridge only opens its D3D12 session when the game calls DLSS, which makes
+// some questions untestable: Prey 2017 has no DLSS of its own, so removing the
+// Luma add-on to see whether Luma is what NVSDK_NGX_D3D12_Init_Ext faults inside
+// also removes every DLSS call, and nothing runs at all. This does the same two
+// calls on its own, on its own device, so the answer no longer depends on the
+// game providing a DLSS feature.
+//
+// It runs once, on its own thread, after a delay long enough for the other
+// add-ons to have registered whatever they register.
+static DWORD WINAPI NgxProbeThread(LPVOID)
+{
+    Sleep(20000);
+
+    Log("");
+    Log("################ NGX probe (probe=1) ################");
+    HMODULE d3d12 = LoadLibraryW(L"d3d12.dll");
+    if (d3d12 == nullptr) { Log("[probe] d3d12.dll would not load"); return 0; }
+
+    auto create_device = reinterpret_cast<PFN_D3D12CreateDevice_>(
+        GetProcAddress(d3d12, "D3D12CreateDevice"));
+    if (create_device == nullptr) { Log("[probe] no D3D12CreateDevice export"); return 0; }
+
+    ID3D12Device *dev = nullptr;
+    DWORD code = 0;
+    HRESULT hr = SafeCreateDevice(create_device, nullptr, &dev, &code);
+    if (code != 0 || FAILED(hr) || dev == nullptr)
+    {
+        wchar_t owner[MAX_PATH] = {};
+        if (code != 0 && NameFaultOwner(owner, MAX_PATH))
+            Log("[probe] D3D12CreateDevice raised 0x%08X at %p, inside %ls",
+                code, g_last_fault_at, owner);
+        else
+            Log("[probe] D3D12CreateDevice failed 0x%08X (exception 0x%08X)", hr, code);
+        Log("############# NGX probe done #############");
+        return 0;
+    }
+    Log("[probe] D3D12 device created");
+
+    HMODULE ngx = FindNgxLoader();
+    if (ngx == nullptr) { Log("[probe] no NGX loader is present"); dev->Release(); return 0; }
+
+    auto init_ext = reinterpret_cast<PFN_Init_Ext>(
+        GetProcAddress(ngx, "NVSDK_NGX_D3D12_Init_Ext"));
+    if (init_ext == nullptr) { Log("[probe] no NVSDK_NGX_D3D12_Init_Ext export"); dev->Release(); return 0; }
+
+    wchar_t data_path[MAX_PATH] = {};
+    GetModuleFileNameW(g_self, data_path, MAX_PATH);
+    if (wchar_t *sl = wcsrchr(data_path, (wchar_t)92)) *(sl + 1) = 0;
+
+    code = 0;
+    NVSDK_NGX_Result r = SafeInitExt(init_ext, 0x1000000ULL, data_path, dev, 0x13, &code);
+    if (code != 0)
+    {
+        wchar_t owner[MAX_PATH] = {};
+        if (NameFaultOwner(owner, MAX_PATH))
+            Log("[probe] Init_Ext raised 0x%08X at %p, inside %ls", code, g_last_fault_at, owner);
+        else
+            Log("[probe] Init_Ext raised 0x%08X", code);
+        Log("[probe] the fault does not need the game to call DLSS, so it belongs to "
+            "this process rather than to any DLSS contract.");
+    }
+    else
+    {
+        Log("[probe] Init_Ext -> %s (0x%08X, %s)",
+            r == NGX_SUCCESS ? "ok" : "refused", r, NgxResultName(r));
+    }
+
+    dev->Release();
+    Log("############# NGX probe done #############");
+    return 0;
+}
+
+// Reads one key straight from the config file. Two callers now: the probe
+// decides whether to run before the bridge has parsed anything, and the Vulkan
+// mirror's gate is deliberately not a BridgeCfg field -- see g_vk_mirror.
+static bool CfgKeyOn(const char *key_eq)
+{
+    // Same two names CfgPath tries, and for the same reason: this runs before
+    // the hooks go in, so a user upgrading from dlss5-dx11-bridge must not lose
+    // the setting that holds them back.
+    char path[MAX_PATH] = {};
+    GetModuleFileNameA(g_self, path, MAX_PATH);
+    char *sl = strrchr(path, (char)92);   // backslash
+    if (sl == nullptr) return false;
+    const size_t room = MAX_PATH - (sl + 1 - path);
+    strcpy_s(sl + 1, room, "dlss5-bridge.cfg");
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES)
+        strcpy_s(sl + 1, room, "dlss5-dx11-bridge.cfg");
+
+    FILE *f = nullptr;
+    if (fopen_s(&f, path, "r") != 0 || f == nullptr) return false;
+    char line[256];
+    bool on = false;
+    const size_t n = strlen(key_eq);
+    while (fgets(line, sizeof(line), f) != nullptr)
+        if (_strnicmp(line, key_eq, n) == 0) { on = true; break; }
+    fclose(f);
+    return on;
+}
+
+// The same file, read the same way, but for a key whose ABSENCE has to mean
+// something other than off. CfgKeyOn answers "is this exact line present", which
+// makes a missing key and an explicit 0 indistinguishable -- fine for probe=1,
+// wrong for anything that should default on.
+//
+// Prefix-matched at the start of a line like its sibling, so a comment line can
+// mention a key without turning it on.
+static int CfgKeyInt(const char *key, int def)
+{
+    char path[MAX_PATH] = {};
+    GetModuleFileNameA(g_self, path, MAX_PATH);
+    char *sl = strrchr(path, (char)92);   // backslash
+    if (sl == nullptr) return def;
+    const size_t room = MAX_PATH - (sl + 1 - path);
+    strcpy_s(sl + 1, room, "dlss5-bridge.cfg");
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES)
+        strcpy_s(sl + 1, room, "dlss5-dx11-bridge.cfg");
+
+    FILE *f = nullptr;
+    if (fopen_s(&f, path, "r") != 0 || f == nullptr) return def;
+    char line[256];
+    int  out = def;
+    const size_t n = strlen(key);
+    while (fgets(line, sizeof(line), f) != nullptr)
+    {
+        if (_strnicmp(line, key, n) != 0 || line[n] != '=') continue;
+        int v = 0;
+        if (sscanf_s(line + n + 1, "%d", &v) == 1) out = v;
+        break;
+    }
+    fclose(f);
+    return out;
+}
+
+static bool ProbeRequested() { return CfgKeyOn("probe=1"); }
+
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
+{
+    if (reason == DLL_PROCESS_ATTACH)
+    {
+        g_self = module;
+        DisableThreadLibraryCalls(module);
+        InitializeCriticalSection(&g_log_cs);
+        InitializeCriticalSection(&g_hook_cs);
+        // Both NGX backends serialise on this one -- see g_ngx_cs. The ready
+        // flag exists because VKM_FORWARD can be reached from a detour before
+        // this line on a process that loads an NGX module unusually early, and
+        // entering an uninitialised section is worse than not serialising.
+        InitializeCriticalSection(&g_ngx_cs);
+        g_ngx_cs_ready = true;
+        // Before RegisterWithReShade, because that is what arms the ReShade
+        // event a second source enters the frame path through, and an
+        // uninitialised section is not a lock that is merely unheld.
+        InitializeCriticalSection(&g_bridge_cs);
+
+        GetModuleFileNameA(module, g_log_path, MAX_PATH);
+        char *slash = strrchr(g_log_path, '\\');
+        if (slash != nullptr)
+            strcpy_s(slash + 1, MAX_PATH - (slash + 1 - g_log_path), "dlss5-bridge.log");
+
+        if (!RegisterWithReShade(module))
+            return FALSE;  // ReShade will unload us; do not leave hooks behind
+
+        // Opt-in and off by default: it creates a D3D12 device in every game
+        // that turns it on. The thread does not start until DllMain returns.
+        if (ProbeRequested())
+            if (HANDLE t = CreateThread(nullptr, 0, NgxProbeThread, nullptr, 0, nullptr))
+                CloseHandle(t);
+
+        // Carry forward the previous run's crash report, if it left one. This
+        // looks for a marker the crash handler writes, not for the absence of a
+        // clean-exit marker: many games terminate the process without ever
+        // running DLL detach, so absence proves nothing and reporting it would
+        // claim a crash on every ordinary launch.
+        char carried[2048] = {};
+        {
+            FILE *old = nullptr;
+            if (fopen_s(&old, g_log_path, "r") == 0 && old != nullptr)
+            {
+                char line[512];
+                bool in_report = false;
+                while (fgets(line, sizeof(line), old) != nullptr)
+                {
+                    if (strstr(line, "### CRASH RECORDED ###") != nullptr)
+                    {
+                        in_report = true;
+                        carried[0] = '\0';
+                        continue;
+                    }
+                    if (in_report && strstr(line, "####") != nullptr) break;
+                    if (in_report) strcat_s(carried, line);
+                }
+                fclose(old);
+            }
+
+            FILE *f = nullptr;
+            if (fopen_s(&f, g_log_path, "w") == 0 && f != nullptr) fclose(f);
+        }
+
+        g_prev_filter = SetUnhandledExceptionFilter(&CrashFilter);
+
+        // First line of every log, so a report can name the build exactly,
+        // followed by everything needed to diagnose a setup remotely.
+        Log("dlss5-bridge %s (built %s %s) attached.", BRIDGE_VERSION, __DATE__, __TIME__);
+        if (carried[0] != '\0')
+        {
+            Log("The previous run crashed. What it recorded at the time:");
+            Log("%s", carried);
+        }
+
+        LogEnvironment();
+        LogNeighbours();
+
+        // Written now rather than when the D3D12 session opens, so the file
+        // exists even in a game where nothing ever hooks -- and so stage=0 is
+        // available as an off switch before launching, without deleting this.
+        CfgWriteDefault();
+        // And read it. stage=0 is tested before the first evaluate, and until
+        // now the only load happened inside the session opener it was meant to
+        // prevent -- so the documented off switch still created a D3D12 device
+        // and started an NGX session before anything looked at the file.
+        CfgReload();
+        // After the config, never before it: stage=0 has to switch this off too,
+        // and the value is not known until the file has been read.
+        SynthRegisterEvents();
+        // Read before StartWatchingForNgx, because it decides whether the module
+        // scan hooks the Vulkan entry points at all.
+        // ON unless the file says otherwise, which is the opposite of how this
+        // shipped. Hooking the Vulkan NGX entry points is a no-op in a process
+        // that has none -- every D3D11 game -- so the only thing the old default
+        // bought was a Vulkan user getting nothing and no way to find out why:
+        // the key was not even written into the generated config, so there was
+        // nothing to discover. It costs a Vulkan game four more patched entry
+        // points per module, which is what it is for.
+        g_vk_mirror = CfgKeyInt("vk_mirror", 1) != 0 ? 1 : 0;
+        VkmRegisterEvents();
+        // Not behind SynthEnabled, unlike the events above. The panel's whole
+        // job is to say which situation this session is in, and "synthesis is
+        // switched off and the mirror is running" is one of the situations it
+        // has to be able to say. It registers a draw callback and nothing else:
+        // no device, no session, no per-frame work unless the user opens the
+        // overlay.
+        PanelRegister();
+
+        g_hook_time = GetTickCount64();
+        StartWatchingForNgx();
+    }
+    else if (reason == DLL_PROCESS_DETACH)
+    {
+        // Stop being told about new libraries before anything else, so no
+        // callback can arrive while the rest of this is tearing down.
+        // Before anything else that can fault. This filter is process-wide and
+        // points into this module; leaving it installed after an unload sends
+        // the next unhandled exception anywhere in the process -- game, driver,
+        // another add-on -- into memory that is gone.
+        if (g_prev_filter != nullptr)
+        {
+            SetUnhandledExceptionFilter(g_prev_filter);
+            g_prev_filter = nullptr;
+        }
+        StopWatchingForNgx();
+        ReportOutcome();
+
+        // Not dead code, however rarely detach runs. A module that unloads with
+        // its jumps still in place and is then loaded again reads its own patch
+        // as the "original bytes" it saves and calls through: the detour lands
+        // in itself and recurses until the stack is gone. The Vulkan port of
+        // this add-on is the counter-example -- its DllMain has only a
+        // DLL_PROCESS_ATTACH branch, so nothing ever wrote the bytes back, and a
+        // second load produced STATUS_STACK_OVERFLOW. Most games never reach
+        // here, which is exactly why it looks removable.
+        // Before the hooks come out, because a game whose GPU is parked at the
+        // mirror's vkCmdWaitEvents is waiting on an event only this add-on can
+        // set -- and an unloaded add-on that never sets it is a device loss for
+        // the whole game rather than a dropped frame.
+        VkmShutdown();
+
+        EnterCriticalSection(&g_hook_cs);
+        for (LONG i = 0; i < g_layer_count; ++i)
+        {
+            HookRemove(g_layer[i].eval);
+            HookRemove(g_layer[i].eval_c);
+            HookRemove(g_layer[i].create);
+            HookRemove(g_layer[i].vk_eval);
+            HookRemove(g_layer[i].vk_eval_c);
+            HookRemove(g_layer[i].vk_create);
+            HookRemove(g_layer[i].vk_create1);
+            g_layer[i].eval.active = g_layer[i].eval_c.active =
+                g_layer[i].create.active = false;
+            g_layer[i].vk_eval.active = g_layer[i].vk_eval_c.active =
+                g_layer[i].vk_create.active = g_layer[i].vk_create1.active = false;
+        }
+        LeaveCriticalSection(&g_hook_cs);
+        if (g_unregister != nullptr) g_unregister(g_self);
+
+        // Kept as a human-readable end-of-session marker only. Nothing reads it:
+        // inferring a crash from its absence is what 1.0.9 removed, because most
+        // games never run detach at all.
+        Log("shut down cleanly.");
+    }
+    return TRUE;
+}
