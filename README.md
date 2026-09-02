@@ -1,8 +1,9 @@
 # dlss5-bridge — RTX Remix R32_SFLOAT depth fix
 
 A minimal patch for [NIGos/dlss5-bridge](https://github.com/NIGos/dlss5-bridge) v1.3.0
-(the last release — the project is abandoned) that makes the Vulkan mirror work
-with **RTX Remix** games.
+that makes the Vulkan mirror work with **RTX Remix** games. The same fix is
+submitted upstream as [PR #21](https://github.com/NIGos/dlss5-bridge/pull/21)
+(against current main, where the exposure texture is already mirrored natively).
 
 ## The problem
 

@@ -1,8 +1,9 @@
 # dlss5-bridge — фикс глубины R32_SFLOAT для RTX Remix
 
-Минимальный патч для [NIGos/dlss5-bridge](https://github.com/NIGos/dlss5-bridge) v1.3.0
-(последний релиз — проект заброшен), который чинит Vulkan-зеркало в играх на
-**RTX Remix**.
+Минимальный патч для [NIGos/dlss5-bridge](https://github.com/NIGos/dlss5-bridge) v1.3.0,
+который чинит Vulkan-зеркало в играх на **RTX Remix**. Тот же фикс отправлен
+в апстрим как [PR #21](https://github.com/NIGos/dlss5-bridge/pull/21)
+(против актуального main, где exposure-текстура уже миррорится нативно).
 
 ## Проблема
 
