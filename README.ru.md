@@ -118,3 +118,7 @@ scripts/painkiller_dlss5.bat            лаунчер Painkiller RTX
 
 MIT — как у оригинального моста (см. `LICENSE`). Апстрим:
 [NIGos/dlss5-bridge](https://github.com/NIGos/dlss5-bridge) (MIT, заброшен).
+
+## Автор
+
+**Perseval** — https://youtube.com/@perseval_BLR

@@ -118,3 +118,7 @@ scripts/painkiller_dlss5.bat           Painkiller RTX launcher
 
 MIT — same as the original bridge (see `LICENSE`). Upstream:
 [NIGos/dlss5-bridge](https://github.com/NIGos/dlss5-bridge) (MIT, abandoned).
+
+## Author
+
+**Perseval** — https://youtube.com/@perseval_BLR
