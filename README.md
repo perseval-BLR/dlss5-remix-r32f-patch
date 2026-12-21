@@ -1,5 +1,7 @@
 # dlss5-bridge — RTX Remix R32_SFLOAT depth fix
 
+[![Buy me a coffee](https://img.shields.io/badge/Buy_me_a_coffee-Boosty-F15F2C?logo=boosty&logoColor=white)](https://boosty.to/perseval/donate) [![Support the project](https://img.shields.io/badge/Support_the_project-Boosty-F15F2C?logo=boosty&logoColor=white)](https://boosty.to/perseval)
+
 A minimal patch for [NIGos/dlss5-bridge](https://github.com/NIGos/dlss5-bridge) v1.3.0
 that makes the Vulkan mirror work with **RTX Remix** games. The same fix is
 submitted upstream as [PR #21](https://github.com/NIGos/dlss5-bridge/pull/21)
